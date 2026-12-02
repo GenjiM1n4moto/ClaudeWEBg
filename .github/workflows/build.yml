@@ -1,6 +1,6 @@
 name: Build
 
-# Every push and pull request is built; pushing a tag like v1.2.0 also publishes ClaudeBg.exe as a release.
+# Every push and pull request is built; pushing a tag like v1.2.0 also publishes ClaudeWEBg.exe as a release.
 on:
   push:
     branches: [main]
@@ -16,14 +16,14 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Build ClaudeBg.exe and run the tests
+      - name: Build ClaudeWEBg.exe and run the tests
         shell: powershell
         run: ./tests/run-tests.ps1
 
       - uses: actions/upload-artifact@v7
         with:
-          name: ClaudeBg
-          path: ClaudeBg.exe
+          name: ClaudeWEBg
+          path: ClaudeWEBg.exe
 
       - name: Publish release
         if: startsWith(github.ref, 'refs/tags/v')
@@ -31,6 +31,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          hash=$(sha256sum ClaudeBg.exe | cut -d' ' -f1)
-          gh release create "$GITHUB_REF_NAME" ClaudeBg.exe --title "$GITHUB_REF_NAME" --generate-notes \
-            --notes "SHA256 of ClaudeBg.exe: \`$hash\`"
+          hash=$(sha256sum ClaudeWEBg.exe | cut -d' ' -f1)
+          gh release create "$GITHUB_REF_NAME" ClaudeWEBg.exe --title "$GITHUB_REF_NAME" --generate-notes \
+            --notes "SHA256 of ClaudeWEBg.exe: \`$hash\`"

@@ -1,19 +1,15 @@
 using System;
+using System.Collections;
 using System.Collections.Generic;
 using System.Diagnostics;
-using System.Drawing;
-using System.Drawing.Imaging;
 using System.IO;
 using System.Linq;
 using System.Reflection;
-using System.Runtime.InteropServices;
-using System.Runtime.Serialization;
 using System.Security.AccessControl;
-using System.Threading;
-using System.Windows.Forms;
 
-// Tests the parts of ClaudeBg.exe that need no Claude window: image loading, settings, the slideshow
-// deck, theme sampling and process checks. Run with tests\run-tests.ps1; exits with the failure count.
+// Tests the parts of ClaudeWEBg.exe that need no Claude window and no Wallpaper Engine: settings, the data
+// folder, fading, process checks, and finding wallpapers in a fake Steam library built in a temp folder.
+// Run with tests\run-tests.ps1; exits with the failure count.
 static class Tests
 {
     const BindingFlags Any = BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Static | BindingFlags.Instance;
@@ -27,26 +23,24 @@ static class Tests
         if (!ok) failures++;
     }
 
-    static object Call(string name, params object[] args) { return app.GetMethod(name, Any, null, args.Select(a => a.GetType()).ToArray(), null).Invoke(null, args); }
-    static object Get(string field) { return app.GetField(field, Any).GetValue(null); }
-    static void Set(string field, object value) { app.GetField(field, Any).SetValue(null, value); }
+    static object Call(string name, params object[] args) { return app.GetMethod(name, Any).Invoke(null, args); }
 
     [STAThread]
     static int Main(string[] args)
     {
-        app = Assembly.LoadFrom(args[0]).GetType("ClaudeBg");
-        dir = Path.Combine(Path.GetTempPath(), "ClaudeBgTests-" + Guid.NewGuid().ToString("N"));
+        app = Assembly.LoadFrom(args[0]).GetType("ClaudeWEBg");
+        dir = Path.Combine(Path.GetTempPath(), "ClaudeWEBgTests-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(dir);
         try
         {
-            Orientation();
             SettingsFile();
             DataFolder();
-            SlideDeck();
-            ThemeSampling();
             Fading();
-            AsyncLoading();
             Processes();
+            LibraryFolders();
+            Projects();
+            Listing();
+            DesktopWallpaper();
         }
         catch (Exception ex) { Check("no exception: " + ex, false); }
         finally { try { Directory.Delete(dir, true); } catch (Exception) { } }
@@ -54,75 +48,69 @@ static class Tests
         return failures;
     }
 
-    // A 300 x 100 red image with a blue square in its top-left corner, tagged with an EXIF orientation.
-    static string TaggedJpeg(string name, int orientation)
-    {
-        using (var b = new Bitmap(300, 100))
-        {
-            using (var g = Graphics.FromImage(b))
-            {
-                g.Clear(Color.Red);
-                g.FillRectangle(Brushes.Blue, 0, 0, 20, 20);
-            }
-            var tag = (PropertyItem)FormatterServices.GetUninitializedObject(typeof(PropertyItem));
-            tag.Id = 0x0112; tag.Type = 3; tag.Len = 2; tag.Value = BitConverter.GetBytes((ushort)orientation);
-            b.SetPropertyItem(tag);
-            string path = Path.Combine(dir, name);
-            b.Save(path, ImageFormat.Jpeg);
-            return path;
-        }
-    }
-
-    static void Orientation()
-    {
-        for (int o = 1; o <= 8; o++)
-        {
-            string path = TaggedJpeg("o" + o + ".jpg", o);
-            Bitmap wic = (Bitmap)Call("LoadImage", path), gdi;
-            using (var raw = Image.FromFile(path)) gdi = (Bitmap)Call("Fit", raw);
-            foreach (var pair in new[] { Tuple.Create("WIC", wic), Tuple.Create("GDI+", gdi) })
-            {
-                var img = pair.Item2;
-                int r = img.Width - 5, b = img.Height - 5;
-                // Where the stored top-left corner belongs once the image is upright, per the EXIF spec.
-                var corner = new[] { null, new[] { 4, 4 }, new[] { r, 4 }, new[] { r, b }, new[] { 4, b },
-                                     new[] { 4, 4 }, new[] { r, 4 }, new[] { r, b }, new[] { 4, b } }[o];
-                var c = img.GetPixel(corner[0], corner[1]);
-                Check(pair.Item1 + " orientation " + o + " shape", (img.Height > img.Width) == (o >= 5));
-                Check(pair.Item1 + " orientation " + o + " corner", c.B > 150 && c.R < 100);
-                img.Dispose();
-            }
-        }
-    }
-
     static Type SettingsType() { return app.GetNestedType("Settings", Any); }
-
     static object LoadSettings(string folder) { return SettingsType().GetMethod("Load").Invoke(null, new object[] { folder }); }
-
-    static object Field(object settings, string name) { return SettingsType().GetField(name).GetValue(settings); }
+    static object Field(object o, string name) { return o.GetType().GetField(name, Any).GetValue(o); }
 
     static void SettingsFile()
     {
         string folder = Path.Combine(dir, "settings");
         Directory.CreateDirectory(folder);
+        string wall = @"D:\Steam Library\steamapps\workshop\content\431960\123\scene.pkg";
         File.WriteAllText(Path.Combine(folder, "settings.ini"),
-            "image=pic.png\nalignX=7\nalignY=-1\nslideFolder=slides\ntint=notacolor\nfocused=0.9\nblur=99\nhideInCapture=true\n");
+            "wallpaper=" + wall + "\nfocused=0.9\nunfocused=0.1\npeek=0.2\nrotateMinutes=-5\nfollowDesktop=1\nhideInCapture=1\nunknown=1\n");
         var s = LoadSettings(folder);
-        Check("relative image path", (string)Field(s, "Image") == Path.Combine(folder, "pic.png"));
-        Check("relative slide folder", (string)Field(s, "SlideFolder") == Path.Combine(folder, "slides"));
-        Check("alignment clamped", (double)Field(s, "AlignX") == 1 && (double)Field(s, "AlignY") == 0);
-        Check("blur clamped", (int)Field(s, "Blur") == 3);
-        Check("bad tint ignored", ((Color)Field(s, "Tint")).ToArgb() == Color.Black.ToArgb());
-        Check("boolean parsed", (bool)Field(s, "HideInCapture"));
+        Check("wallpaper path kept as is", (string)Field(s, "Wallpaper") == wall);
+        Check("opacity read", (double)Field(s, "Focused") == 0.9);
+        Check("opacity clamped", (double)Field(s, "Unfocused") == 0.3);
+        Check("peek level read", (double)Field(s, "Peek") == 0.2);
+        Check("negative rotation clamped", (int)Field(s, "RotateMinutes") == 0);
 
         SettingsType().GetMethod("Save").Invoke(s, null);
         SettingsType().GetMethod("Save").Invoke(s, null); // the second save replaces the first
         var again = LoadSettings(folder);
-        Check("save round-trips", (double)Field(again, "Focused") == 0.9 && (string)Field(again, "Image") == Path.Combine(folder, "pic.png"));
+        Check("save round-trips", (double)Field(again, "Focused") == 0.9 && (string)Field(again, "Wallpaper") == wall
+            && (double)Field(again, "Peek") == 0.2 && (bool)Field(again, "FollowDesktop"));
+        Check("no own pick yet while following", (string)Field(again, "Custom") == "");
+
+        string mine = @"D:\Steam Library\steamapps\workshop\content\431960\456\scene.pkg";
+        File.WriteAllText(Path.Combine(folder, "settings.ini"), "wallpaper=" + wall + "\nfollowDesktop=1\ncustom=" + mine + "\n");
+        var withMine = LoadSettings(folder);
+        SettingsType().GetMethod("Save").Invoke(withMine, null);
+        Check("own pick kept while following the desktop", (string)Field(LoadSettings(folder), "Custom") == mine);
+        File.WriteAllText(Path.Combine(folder, "settings.ini"), "wallpaper=" + wall + "\nfollowDesktop=0\n");
+        Check("an older file's chosen wallpaper becomes the own pick", (string)Field(LoadSettings(folder), "Custom") == wall);
+        File.WriteAllText(Path.Combine(folder, "settings.ini"), "followDesktop=0\n");
+        Check("following the desktop can be turned off", !(bool)Field(LoadSettings(folder), "FollowDesktop"));
         Check("no temporary file left", !File.Exists(Path.Combine(folder, "settings.ini.tmp")));
 
+        File.WriteAllText(Path.Combine(folder, "settings.ini"), "peek=0\n");
+        Check("peek 0 (hide Claude whole) is allowed", (double)Field(LoadSettings(folder), "Peek") == 0);
+        File.WriteAllText(Path.Combine(folder, "settings.ini"), "peek=-1\n");
+        Check("negative peek clamped to 0", (double)Field(LoadSettings(folder), "Peek") == 0);
+
         var fresh = LoadSettings(Path.Combine(dir, "missing"));
-        Check("defaults without a file", (double)Field(fresh, "Focused") == 0.88 && (string)Field(fresh, "SlideFolder") == "");
+        Check("defaults without a file", (double)Field(fresh, "Focused") == 0.88 && (double)Field(fresh, "Unfocused") == 0.75
+            && (double)Field(fresh, "Peek") == 0.3 && (string)Field(fresh, "Wallpaper") == "" && (int)Field(fresh, "RotateMinutes") == 0
+            && !(bool)Field(fresh, "FollowDesktop"));
+        Check("silent behind Claude by default", !(bool)Field(fresh, "Sound"));
+
+        File.WriteAllText(Path.Combine(folder, "settings.ini"), "sound=1\n");
+        var loud = LoadSettings(folder);
+        SettingsType().GetMethod("Save").Invoke(loud, null);
+        Check("sound turned on is kept", (bool)Field(LoadSettings(folder), "Sound"));
+        File.WriteAllText(Path.Combine(folder, "settings.ini"), "sound=0\n");
+        Check("sound can be turned off", !(bool)Field(LoadSettings(folder), "Sound"));
+
+        string muteArgs = (string)Call("VolumeArgs", 0);
+        Check("mute goes to Claude's wallpaper window only",
+            muteArgs == "-control applyProperties -location \"ClaudeWEBg\" -properties RAW~({\"volume\":0})~END");
+        Check("sound on uses Wallpaper Engine's default volume", ((string)Call("VolumeArgs", 50)).Contains("RAW~({\"volume\":50})~END"));
+
+        Func<double, double, byte> peek = (level, normal) => (byte)Call("PeekAlpha", level, normal);
+        Check("peek alpha is the peek level", peek(0.4, 0.6) == 102);
+        Check("peek 0 hides Claude whole", peek(0, 0.6) == 0);
+        Check("peek never shows more than the normal level", peek(0.4, 0.3) == peek(0.3, 0.6));
     }
 
     static void DataFolder()
@@ -134,7 +122,7 @@ static class Tests
         var acl = info.GetAccessControl();
         acl.AddAccessRule(deny);
         info.SetAccessControl(acl);
-        string local = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ClaudeBg");
+        string local = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ClaudeWEBg");
         bool existed = Directory.Exists(local);
         try { Check("read-only folder falls back to LOCALAPPDATA", (string)Call("DataDir", locked) == local); }
         finally
@@ -143,49 +131,6 @@ static class Tests
             info.SetAccessControl(acl);
             if (!existed && Directory.Exists(local) && !Directory.EnumerateFileSystemEntries(local).Any()) Directory.Delete(local);
         }
-    }
-
-    static void UseSlideFolder(string folder)
-    {
-        var s = LoadSettings(Path.Combine(dir, "missing"));
-        SettingsType().GetField("SlideFolder").SetValue(s, folder);
-        Set("cfg", s);
-        ((List<string>)Get("slideDeck")).Clear();
-    }
-
-    static void SlideDeck()
-    {
-        string folder = Path.Combine(dir, "slides");
-        Directory.CreateDirectory(folder);
-        var files = Enumerable.Range(0, 5).Select(i => Path.Combine(folder, "s" + i + ".png")).ToList();
-        foreach (var f in files) File.WriteAllText(f, "");
-        File.WriteAllText(Path.Combine(folder, "notes.txt"), "");
-        UseSlideFolder(folder);
-        Set("currentImage", null);
-
-        var taken = new List<string>();
-        for (int i = 0; i < 10; i++)
-        {
-            var next = (string)Call("TakeSlide");
-            Check("deck never repeats the image on screen (" + i + ")", next != null && next != (string)Get("currentImage"));
-            Set("currentImage", next);
-            taken.Add(next);
-        }
-        Check("first round deals every image once", taken.Take(5).OrderBy(f => f).SequenceEqual(files));
-        Check("second round deals every image once", taken.Skip(5).OrderBy(f => f).SequenceEqual(files));
-
-        File.Delete(files[4]);
-        var seen = Enumerable.Range(0, 8).Select(i => (string)Call("TakeSlide")).ToList();
-        Check("deleted images are dropped", !seen.Contains(files[4]));
-
-        string single = Path.Combine(dir, "single");
-        Directory.CreateDirectory(single);
-        File.WriteAllText(Path.Combine(single, "only.jpg"), "");
-        UseSlideFolder(single);
-        Set("currentImage", Path.Combine(single, "only.jpg"));
-        Check("one image already on screen: nothing new", Call("TakeSlide") == null);
-        UseSlideFolder(Path.Combine(dir, "nowhere"));
-        Check("missing folder: nothing", Call("TakeSlide") == null);
     }
 
     static void Fading()
@@ -205,76 +150,90 @@ static class Tests
         Check("a clock that went backwards holds the start", at(255, 191, -50) == 255);
     }
 
-    static bool? Sample(Color fill, Color text)
-    {
-        using (var b = new Bitmap(400, 300, PixelFormat.Format32bppRgb))
-        {
-            using (var g = Graphics.FromImage(b))
-            {
-                g.Clear(fill);
-                g.FillRectangle(new SolidBrush(text), 50, 50, 100, 40); // some "content" that must not win the vote
-            }
-            var data = b.LockBits(new Rectangle(0, 0, b.Width, b.Height), ImageLockMode.ReadOnly, b.PixelFormat);
-            try { return (bool?)Call("DarkFromSamples", data.Scan0, data.Stride, b.Width, b.Height); }
-            finally { b.UnlockBits(data); }
-        }
-    }
-
-    static void ThemeSampling()
-    {
-        Check("dark page is dark", Sample(Color.FromArgb(0x26, 0x26, 0x24), Color.White) == true);
-        Check("light page is light", Sample(Color.FromArgb(0xFA, 0xF9, 0xF5), Color.Black) == false);
-        Check("failed capture is unknown", Sample(Color.Black, Color.Black) == null);
-    }
-
-    // Pumps messages until the condition holds or five seconds pass.
-    static bool WaitFor(Func<bool> condition)
-    {
-        var clock = Stopwatch.StartNew();
-        while (!condition() && clock.ElapsedMilliseconds < 5000) { Application.DoEvents(); Thread.Sleep(10); }
-        return condition();
-    }
-
-    static void AsyncLoading()
-    {
-        var context = new WindowsFormsSynchronizationContext();
-        SynchronizationContext.SetSynchronizationContext(context);
-        Set("ui", context);
-        using (var tray = new NotifyIcon())
-        {
-            Set("tray", tray);
-            string a = TaggedJpeg("a.jpg", 1), b = TaggedJpeg("b.jpg", 6);
-            Set("currentImage", null);
-
-            bool? result = null;
-            app.GetMethod("SetImageAsync", Any).Invoke(null, new object[] { a, (Action<bool>)(ok => result = ok) });
-            Check("async load reports success", WaitFor(() => result.HasValue) && result == true);
-            Check("async load shows the image", (string)Get("currentImage") == a && Get("bgImage") != null && tray.Icon != null);
-
-            // Two loads racing: the later choice wins even if the earlier one finishes last.
-            app.GetMethod("SetImageAsync", Any).Invoke(null, new object[] { b, null });
-            app.GetMethod("SetImageAsync", Any).Invoke(null, new object[] { a, (Action<bool>)(ok => result = ok) });
-            result = null;
-            WaitFor(() => result.HasValue);
-            var settle = Stopwatch.StartNew(); // give the earlier load time to land too
-            while (settle.ElapsedMilliseconds < 1500) { Application.DoEvents(); Thread.Sleep(10); }
-            Check("latest of two racing loads wins", (string)Get("currentImage") == a && ((Image)Get("bgImage")).Width > ((Image)Get("bgImage")).Height);
-
-            string broken = Path.Combine(dir, "broken.jpg");
-            File.WriteAllText(broken, "not an image");
-            result = null;
-            app.GetMethod("SetImageAsync", Any).Invoke(null, new object[] { broken, (Action<bool>)(ok => result = ok) });
-            Check("broken image reports failure", WaitFor(() => result.HasValue) && result == false);
-            Check("broken image keeps the last one", (string)Get("currentImage") == a);
-            Set("tray", null);
-        }
-    }
-
     static void Processes()
     {
         Check("this process is not Claude", !(bool)Call("IsClaudePid", (uint)Process.GetCurrentProcess().Id));
         Check("a pid nobody has is not Claude", !(bool)Call("IsClaudePid", (uint)0x7FFFFFF0));
         var claude = Process.GetProcessesByName("claude").FirstOrDefault();
         if (claude != null) Check("running Claude is found", (bool)Call("IsClaudePid", (uint)claude.Id));
+    }
+
+    static void LibraryFolders()
+    {
+        string vdf = "\"libraryfolders\"\n{\n\t\"0\"\n\t{\n\t\t\"path\"\t\t\"C:\\\\Program Files (x86)\\\\Steam\"\n\t\t\"label\"\t\t\"\"\n" +
+                     "\t\t\"apps\"\n\t\t{\n\t\t\t\"431960\"\t\t\"123\"\n\t\t}\n\t}\n\t\"1\"\n\t{\n\t\t\"path\"\t\t\"D:\\\\SteamLibrary\"\n\t}\n}\n";
+        var libs = (List<string>)Call("ParseLibraryFolders", vdf);
+        Check("library paths read and unescaped", libs.SequenceEqual(new[] { @"C:\Program Files (x86)\Steam", @"D:\SteamLibrary" }));
+        Check("no libraries in an empty file", ((List<string>)Call("ParseLibraryFolders", "")).Count == 0);
+    }
+
+    // Writes a Wallpaper Engine project: project.json plus the files it names.
+    static string Project(string root, string name, string json, params string[] files)
+    {
+        string folder = Path.Combine(root, name);
+        Directory.CreateDirectory(folder);
+        File.WriteAllText(Path.Combine(folder, "project.json"), json);
+        foreach (var f in files)
+        {
+            string path = Path.Combine(folder, f);
+            Directory.CreateDirectory(Path.GetDirectoryName(path));
+            File.WriteAllText(path, "");
+        }
+        return folder;
+    }
+
+    static object Read(string folder) { return Call("ReadProject", folder, false); }
+
+    static void Projects()
+    {
+        string root = Path.Combine(dir, "projects");
+        var scene = Read(Project(root, "scene", "{\"title\":\"Rain\",\"type\":\"scene\",\"file\":\"scene.json\",\"preview\":\"preview.gif\"}", "scene.pkg", "preview.gif"));
+        Check("scene plays its scene.pkg", scene != null && ((string)Field(scene, "File")).EndsWith(@"scene\scene.pkg"));
+        Check("scene title and type", scene != null && (string)Field(scene, "Title") == "Rain" && (string)Field(scene, "Type") == "scene");
+        Check("preview path is in the folder", scene != null && (string)Field(scene, "Preview") == Path.Combine(root, "scene", "preview.gif"));
+
+        var loose = Read(Project(root, "loose", "{\"title\":\"Loose\",\"type\":\"Scene\",\"file\":\"scene.json\"}", "scene.json"));
+        Check("unpacked scene plays its scene.json", loose != null && ((string)Field(loose, "File")).EndsWith(@"loose\scene.json"));
+
+        var video = Read(Project(root, "video", "{\"title\":\"  Sea  \",\"type\":\"video\",\"file\":\"clips/sea.mp4\"}", @"clips\sea.mp4"));
+        Check("video plays its file, title trimmed", video != null && ((string)Field(video, "File")).EndsWith(@"video\clips\sea.mp4") && (string)Field(video, "Title") == "Sea");
+
+        var web = Read(Project(root, "web", "\uFEFF{\"type\":\"web\",\"file\":\"index.html\"}", "index.html"));
+        Check("web without title is named after its folder", web != null && (string)Field(web, "Title") == "web");
+
+        Check("application wallpapers are skipped", Read(Project(root, "app", "{\"title\":\"App\",\"type\":\"application\",\"file\":\"a.exe\"}", "a.exe")) == null);
+        Check("missing file is skipped", Read(Project(root, "gone", "{\"title\":\"Gone\",\"type\":\"video\",\"file\":\"gone.mp4\"}")) == null);
+        Check("broken json is skipped", Read(Project(root, "broken", "{not json")) == null);
+        Check("folder without project.json is skipped", Read(Path.Combine(root, "nothing")) == null);
+    }
+
+    static void Listing()
+    {
+        string lib1 = Path.Combine(dir, "lib1"), lib2 = Path.Combine(dir, "lib2"), weDir = Path.Combine(dir, "we");
+        string ws1 = Path.Combine(lib1, "steamapps", "workshop", "content", "431960");
+        string ws2 = Path.Combine(lib2, "steamapps", "workshop", "content", "431960");
+        Project(ws1, "1", "{\"title\":\"b scene\",\"type\":\"scene\",\"file\":\"scene.json\"}", "scene.pkg");
+        Project(ws2, "2", "{\"title\":\"A video\",\"type\":\"video\",\"file\":\"v.mp4\"}", "v.mp4");
+        Project(ws2, "3", "{\"title\":\"App\",\"type\":\"application\",\"file\":\"a.exe\"}", "a.exe");
+        Project(Path.Combine(weDir, "projects", "defaultprojects"), "d", "{\"title\":\"c builtin\",\"type\":\"web\",\"file\":\"index.html\"}", "index.html");
+        Project(Path.Combine(weDir, "projects", "myprojects"), "m", "{\"title\":\"D mine\",\"type\":\"video\",\"file\":\"m.mp4\"}", "m.mp4");
+
+        var list = ((IList)Call("ListWallpapers", new List<string> { lib1, lib2, lib1, Path.Combine(dir, "nolib") }, weDir)).Cast<object>().ToList();
+        Check("every playable wallpaper listed once", list.Count == 4);
+        Check("sorted by title, ignoring case", list.Select(w => (string)Field(w, "Title")).SequenceEqual(new[] { "A video", "b scene", "c builtin", "D mine" }));
+        Check("built-ins marked", list.Where(w => (bool)Field(w, "Builtin")).Select(w => (string)Field(w, "Title")).SequenceEqual(new[] { "c builtin" }));
+
+        var none = (IList)Call("ListWallpapers", new List<string>(), null);
+        Check("nothing installed: empty list", none.Count == 0);
+    }
+
+    static void DesktopWallpaper()
+    {
+        string config = "{\"?installdirectory\":\"x\",\"steamuser\":{\"general\":{\"wallpaperconfig\":{\"selectedwallpapers\":{" +
+            "\"Monitor1\":{\"file\":\"D:/b/scene.pkg\"},\"Monitor0\":{\"file\":\"D:/Steam Library/steamapps/workshop/content/431960/9/scene.pkg\"}}}}}}";
+        Check("main screen's wallpaper read", (string)Call("DesktopWallpaper", config) == @"D:\Steam Library\steamapps\workshop\content\431960\9\scene.pkg");
+        string other = "{\"u\":{\"general\":{\"wallpaperconfig\":{\"selectedwallpapers\":{\"Monitor2\":{\"file\":\"E:/w/v.mp4\"}}}}}}";
+        Check("first screen used when there is no Monitor0", (string)Call("DesktopWallpaper", other) == @"E:\w\v.mp4");
+        Check("nothing selected: null", Call("DesktopWallpaper", "{\"u\":{\"general\":{}}}") == null);
     }
 }

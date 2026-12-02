@@ -1,0 +1,5 @@
+{
+  "name": "claudewebg",
+  "owner": { "name": "ClaudeWEBg" },
+  "plugins": [{ "name": "black-glass", "source": "./", "description": "Pure black background with white text for a translucent Claude window over a wallpaper." }]
+}
