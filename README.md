@@ -17,7 +17,7 @@ ClaudeWEBg 在 Windows 上把 **Wallpaper Engine 的壁纸**放到 Claude 桌面
 - 打开、还原、最大化、贴边时有动画处理：Claude 先保持不透明，等 Windows 的动画结束再淡入，壁纸不会从动画边缘漏出来
 
 **选哪张壁纸**
-- 自动找到 Steam 各个库里订阅的创意工坊壁纸、Wallpaper Engine 自带的壁纸和「我的项目」里的壁纸。托盘菜单按 场景 / 视频 / 网页 / 自带 分组，并带预览缩略图
+- 自动找到 Steam 各个库里订阅的创意工坊壁纸、Wallpaper Engine 自带的壁纸和「我的项目」里的壁纸。托盘菜单按 场景 / 视频 / 网页 / 自带 分组，并带预览缩略图。预设（preset，别人在某张壁纸上存好的一套设置）也能放，前提是它依赖的原壁纸也订阅着
 - 壁纸有两个来源，可以在托盘菜单最上面选，也可以按 `Ctrl+Alt+W` 来回切换：
   - **跟着桌面**：始终播放 Wallpaper Engine 在主屏幕上放的那张。你在 Wallpaper Engine 里换了壁纸，Claude 后面 2 秒内会跟着换。第一次启动默认用这个
   - **我选的**：你自己在「选壁纸」里挑的那张。切回「跟着桌面」时它会被记住，按一下快捷键就能切回来
@@ -26,6 +26,7 @@ ClaudeWEBg 在 Windows 上把 **Wallpaper Engine 的壁纸**放到 Claude 桌面
 **看清壁纸，也看清字**
 - 用 Claude 时和切到别的程序时可以分别设不透明度（40%～100%，默认分别是 88% 和 75%）
 - `Ctrl+Alt+K` 偷看：Claude 淡到 30%（字还看得清），壁纸露得更多。偷看期间点击会穿透 Claude，不会误点到按钮。再按一次、在壁纸上点一下或切到别的程序，Claude 就会淡回来
+- `Ctrl+Alt+J` 看清字：和偷看正好相反，Claude 渐变到「看清字时的不透明度」（默认 85%，可选 70% 或 100%），字一下子变实，壁纸在后面暗下去。再按一次退回平时的不透明度。它会一直保持，切到别的程序也不退，开始偷看时会自动结束。Windows 只能整窗调不透明度，所以没法只让字变实而背景保持全透（试过「颜色键」，Claude 的窗口不吃这一招）
 - 配套的「黑玻璃」主题把 Claude 改成纯黑背景、白字，半透明时字最清楚、壁纸不发灰（可选，见下文）
 
 **其他**
@@ -56,11 +57,12 @@ exe 没有代码签名，第一次运行时 Windows SmartScreen 可能会拦一�
 | --- | --- |
 | 启用 | 开关壁纸（`Ctrl+Alt+B`） |
 | 偷看壁纸 | 让 Claude 暂时淡下去（`Ctrl+Alt+K`） |
+| 看清字 | 让 Claude 暂时变实，方便看字（`Ctrl+Alt+J`） |
 | 跟着桌面 / 我选的 | 选择壁纸来源（`Ctrl+Alt+W` 切换） |
 | 选壁纸 | 按类型列出所有壁纸，带缩略图 |
 | 随机换一张 / 自动轮换 | 随机换一张；或每 15 分钟、30 分钟、1 小时换一张 |
 | 重新加载壁纸 | 重新打开壁纸窗口，壁纸卡住时用 |
-| 三个不透明度 | 用 Claude 时、切到别的程序时、偷看时各自的不透明度 |
+| 四个不透明度 | 用 Claude 时、切到别的程序时、偷看时、看清字时各自的不透明度 |
 | 壁纸声音 | Claude 后面这张出不出声，默认不出声 |
 | 开机自启 | 登录 Windows 后自动运行 |
 | 退出 | 退出，并把 Claude 恢复成不透明 |
@@ -73,6 +75,7 @@ exe 没有代码签名，第一次运行时 Windows SmartScreen 可能会拦一�
 | --- | --- |
 | `ClaudeWEBg.exe --toggle` | 开关壁纸，同 `Ctrl+Alt+B` |
 | `ClaudeWEBg.exe --peek` | 开始或结束偷看，同 `Ctrl+Alt+K` |
+| `ClaudeWEBg.exe --read` | 开始或结束看清字，同 `Ctrl+Alt+J` |
 | `ClaudeWEBg.exe --switch` | 在「跟着桌面」和「我选的」之间切换，同 `Ctrl+Alt+W` |
 | `ClaudeWEBg.exe --next` | 随机换一张 |
 | `ClaudeWEBg.exe --restore` | 退出，并恢复 Claude 窗口；程序已经被强制结束时，用它把 Claude 调回不透明 |
@@ -110,10 +113,10 @@ wallpaper64.exe -control openWallpaper -file <壁纸文件> -playInWindow <窗�
 
 ## 代价和限制
 
-- Windows 的不透明度只能作用于整个窗口，Claude 的文字也会跟着变淡。看不清的话，可以调高「用 Claude 时的不透明度」、换黑玻璃主题，或者按 `Ctrl+Alt+B` 临时关掉
+- Windows 的不透明度只能作用于整个窗口，Claude 的文字也会跟着变淡。看不清的话，可以按 `Ctrl+Alt+J` 看清字、调高「用 Claude 时的不透明度」、换黑玻璃主题，或者按 `Ctrl+Alt+B` 临时关掉
 - 做不到「背景全透、文字不透」：Claude 的主窗口创建时用的是不透明背景，没有开 Electron 的 `transparent` 选项，而这个选项只能在创建窗口时设置
 - 只给一个 Claude 窗口垫壁纸，因为 Wallpaper Engine 一次只渲染一份
-- 应用程序类壁纸（application）放不了
+- 应用程序类壁纸（application）放不了。「跟着桌面」时如果桌面换成了放不了的壁纸，托盘会弹提示，Claude 后面继续放上一张
 - 有些新上传的壁纸需要 Wallpaper Engine 的测试版（beta）才能打开，Wallpaper Engine 自己会提示「需要更新版本」
 - 半透明窗口要由 DWM 合成。实测 DWM 的 GPU 占用从约 2% 涨到约 10%，Wallpaper Engine 在窗口里渲染大约占一个 CPU 核心的 3%～6%。Claude 本身的响应速度没有变化
 - 静音靠的是 `wallpaper64.exe -control applyProperties -location ClaudeWEBg -properties RAW~({"volume":0})~END`。`-location` 填的是 `-playInWindow` 的窗口名，所以只作用于这个窗口。`-control mute` 会把所有壁纸一起静音，所以没有用它。壁纸刚打开时会连发三次，以免还在加载的壁纸漏掉

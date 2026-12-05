@@ -89,6 +89,14 @@ static class Tests
         File.WriteAllText(Path.Combine(folder, "settings.ini"), "peek=-1\n");
         Check("negative peek clamped to 0", (double)Field(LoadSettings(folder), "Peek") == 0);
 
+        File.WriteAllText(Path.Combine(folder, "settings.ini"), "read=0.7\n");
+        var reader = LoadSettings(folder);
+        SettingsType().GetMethod("Save").Invoke(reader, null);
+        Check("reading level read and kept", (double)Field(LoadSettings(folder), "Read") == 0.7);
+        File.WriteAllText(Path.Combine(folder, "settings.ini"), "read=0.1\n");
+        Check("reading level clamped to 50%", (double)Field(LoadSettings(folder), "Read") == 0.5);
+        Check("reading level defaults to 85%", (double)Field(LoadSettings(Path.Combine(dir, "missing")), "Read") == 0.85);
+
         var fresh = LoadSettings(Path.Combine(dir, "missing"));
         Check("defaults without a file", (double)Field(fresh, "Focused") == 0.88 && (double)Field(fresh, "Unfocused") == 0.75
             && (double)Field(fresh, "Peek") == 0.3 && (string)Field(fresh, "Wallpaper") == "" && (int)Field(fresh, "RotateMinutes") == 0
@@ -102,10 +110,32 @@ static class Tests
         File.WriteAllText(Path.Combine(folder, "settings.ini"), "sound=0\n");
         Check("sound can be turned off", !(bool)Field(LoadSettings(folder), "Sound"));
 
-        string muteArgs = (string)Call("VolumeArgs", 0);
+        string muteArgs = (string)Call("VolumeArgs", false, null);
         Check("mute goes to Claude's wallpaper window only",
             muteArgs == "-control applyProperties -location \"ClaudeWEBg\" -properties RAW~({\"volume\":0})~END");
-        Check("sound on uses Wallpaper Engine's default volume", ((string)Call("VolumeArgs", 50)).Contains("RAW~({\"volume\":50})~END"));
+        Check("sound on uses Wallpaper Engine's default volume", ((string)Call("VolumeArgs", true, null)).Contains("RAW~({\"volume\":50})~END"));
+
+        // A web wallpaper with sliders of its own for its music and video, and a preset of it that set the music to 25.
+        string ws = Path.Combine(dir, "volumes");
+        Project(ws, "base", "{\"type\":\"web\",\"file\":\"index.html\",\"general\":{\"properties\":{" +
+            "\"MuiscVolume\":{\"type\":\"slider\",\"min\":0,\"max\":100,\"value\":50,\"text\":\"音量Volume\"}," +
+            "\"VideoVolume\":{\"type\":\"slider\",\"min\":0,\"max\":100,\"value\":0,\"text\":\"音量Volume<br/>部分视频有声音\"}," +
+            "\"bgmLevel\":{\"type\":\"slider\",\"min\":5,\"max\":100,\"value\":60,\"text\":\"BGM volume\"}," +
+            "\"audio_amplitude\":{\"type\":\"slider\",\"min\":1,\"max\":10,\"value\":5,\"text\":\"音频振幅Audio Amplitude\"}," +
+            "\"showVolume\":{\"type\":\"bool\",\"value\":true,\"text\":\"Show volume\"}}}}", "index.html");
+        string presetDir = Project(ws, "preset", "{\"preset\":{\"MuiscVolume\":25},\"dependency\":\"base\"}");
+        Check("mute turns the wallpaper's own volume sliders to their lowest",
+            (string)Call("VolumeArgs", false, Path.Combine(ws, "base")) ==
+            "-control applyProperties -location \"ClaudeWEBg\" -properties RAW~({\"volume\":0,\"MuiscVolume\":0,\"VideoVolume\":0,\"bgmLevel\":5})~END");
+        Check("a preset's sliders come from its base, sound on restores what the preset set",
+            ((string)Call("VolumeArgs", true, presetDir)).Contains("RAW~({\"volume\":50,\"MuiscVolume\":25,\"VideoVolume\":0,\"bgmLevel\":60})~END"));
+        Check("a wallpaper without sliders of its own: volume only",
+            ((string)Call("VolumeArgs", false, Path.Combine(dir, "nowhere"))).Contains("RAW~({\"volume\":0})~END"));
+
+        Func<double, double, byte> read = (level, normal) => (byte)Call("ReadAlpha", level, normal);
+        Check("reading raises Claude to the reading level", read(0.85, 0.4) == 217);
+        Check("reading never makes Claude fainter", read(0.85, 0.95) == 242);
+        Check("reading at 100% is fully opaque", read(1.0, 0.4) == 255);
 
         Func<double, double, byte> peek = (level, normal) => (byte)Call("PeekAlpha", level, normal);
         Check("peek alpha is the peek level", peek(0.4, 0.6) == 102);
@@ -200,6 +230,14 @@ static class Tests
 
         var web = Read(Project(root, "web", "\uFEFF{\"type\":\"web\",\"file\":\"index.html\"}", "index.html"));
         Check("web without title is named after its folder", web != null && (string)Field(web, "Title") == "web");
+
+        Project(root, "base", "{\"title\":\"Base\",\"type\":\"web\",\"file\":\"index.html\"}", "index.html");
+        var preset = Read(Project(root, "preset", "{\"title\":\"My take\",\"preset\":{\"selectvideo\":\"files/v.webm\"},\"dependency\":\"base\",\"preview\":\"preview.jpg\"}", @"files\v.webm", "preview.jpg"));
+        Check("preset plays from its own project.json", preset != null && (string)Field(preset, "File") == Path.Combine(root, "preset", "project.json"));
+        Check("preset takes its base wallpaper's type", preset != null && (string)Field(preset, "Type") == "web" && (string)Field(preset, "Title") == "My take");
+        Check("preset without its base is skipped", Read(Project(root, "orphan", "{\"title\":\"Orphan\",\"preset\":{},\"dependency\":\"missing\"}")) == null);
+        Project(root, "appbase", "{\"title\":\"App\",\"type\":\"application\",\"file\":\"a.exe\"}", "a.exe");
+        Check("preset of an application is skipped", Read(Project(root, "apppreset", "{\"preset\":{},\"dependency\":\"appbase\"}")) == null);
 
         Check("application wallpapers are skipped", Read(Project(root, "app", "{\"title\":\"App\",\"type\":\"application\",\"file\":\"a.exe\"}", "a.exe")) == null);
         Check("missing file is skipped", Read(Project(root, "gone", "{\"title\":\"Gone\",\"type\":\"video\",\"file\":\"gone.mp4\"}")) == null);

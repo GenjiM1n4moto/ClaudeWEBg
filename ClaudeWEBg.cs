@@ -20,9 +20,9 @@ using Timer = System.Windows.Forms.Timer;
 [assembly: AssemblyProduct("Claude WE background")]
 [assembly: AssemblyDescription("Plays a Wallpaper Engine wallpaper behind the Claude desktop window. Unofficial.")]
 [assembly: AssemblyCopyright("Copyright (c) 2026 NQK923 and ClaudeWEBg contributors, MIT License")]
-[assembly: AssemblyVersion("0.1.0.0")]
-[assembly: AssemblyFileVersion("0.1.0.0")]
-[assembly: AssemblyInformationalVersion("0.1.0")]
+[assembly: AssemblyVersion("0.2.0.0")]
+[assembly: AssemblyFileVersion("0.2.0.0")]
+[assembly: AssemblyInformationalVersion("0.2.0")]
 
 // Plays a Wallpaper Engine wallpaper behind the Claude desktop window and makes that window semi-transparent.
 // Wallpaper Engine renders the wallpaper itself, in a window it opens on request (its -playInWindow command);
@@ -120,8 +120,8 @@ public static class ClaudeWEBg
     // started with no command, it posts CmdAlready so the running one says where it is.
     const string HostTitle = "ClaudeWEBg host";
     const int WM_APP_COMMAND = 0x8000 + 1;
-    const int CmdToggle = 1, CmdNext = 2, CmdExit = 3, CmdAlready = 4, CmdPeek = 5, CmdSwitch = 6;
-    const int HotkeyToggle = 1, HotkeyPeek = 2, HotkeySwitch = 3;
+    const int CmdToggle = 1, CmdNext = 2, CmdExit = 3, CmdAlready = 4, CmdPeek = 5, CmdSwitch = 6, CmdRead = 7;
+    const int HotkeyToggle = 1, HotkeyPeek = 2, HotkeySwitch = 3, HotkeyRead = 4;
 
     const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
     const string RunValue = "ClaudeWEBg";
@@ -141,7 +141,9 @@ public static class ClaudeWEBg
         // How opaque Claude stays while peeking. Above 0 the words stay readable, best with a black Claude theme,
         // where a lower opacity only dims the wallpaper and the white words keep their lift over it. 0 hides Claude whole.
         public double Peek = 0.3;
-        public int RotateMinutes;              // 0 = keep the chosen wallpaper
+        // How opaque Claude turns while reading (Ctrl+Alt+J): the words come up solid, the wallpaper only dims behind them.
+        public double Read = 0.85;
+        public int RotateMinutes;             // 0 = keep the chosen wallpaper
         public bool FollowDesktop;             // play whatever Wallpaper Engine shows on the main screen, switching with it
         public string Custom = "";             // the person's own pick, kept while following the desktop so Ctrl+Alt+W can go back to it
         public bool Sound;                     // off: the wallpaper behind Claude plays silent, its sound stays with the desktop
@@ -163,6 +165,7 @@ public static class ClaudeWEBg
                     case "focused": if (num) s.Focused = Math.Max(0.3, Math.Min(1, d)); break;
                     case "unfocused": if (num) s.Unfocused = Math.Max(0.3, Math.Min(1, d)); break;
                     case "peek": if (num) s.Peek = Math.Max(0, Math.Min(0.9, d)); break;
+                    case "read": if (num) s.Read = Math.Max(0.5, Math.Min(1, d)); break;
                     case "rotateMinutes": if (num) s.RotateMinutes = Math.Max(0, (int)d); break;
                     case "followDesktop": s.FollowDesktop = num && d != 0; break;
                     case "custom": s.Custom = v; break;
@@ -182,7 +185,7 @@ public static class ClaudeWEBg
             {
                 System.IO.File.WriteAllLines(tmp, new[] {
                     "wallpaper=" + Wallpaper,
-                    "focused=" + f(Focused), "unfocused=" + f(Unfocused), "peek=" + f(Peek),
+                    "focused=" + f(Focused), "unfocused=" + f(Unfocused), "peek=" + f(Peek), "read=" + f(Read),
                     "rotateMinutes=" + RotateMinutes, "followDesktop=" + (FollowDesktop ? 1 : 0), "custom=" + Custom,
                     "sound=" + (Sound ? 1 : 0) }, new UTF8Encoding(false));
                 if (System.IO.File.Exists(File)) System.IO.File.Replace(tmp, File, null);
@@ -209,6 +212,7 @@ public static class ClaudeWEBg
             if (m.Msg == WM_HOTKEY)
             {
                 if ((int)m.WParam == HotkeyPeek) Peek();
+                else if ((int)m.WParam == HotkeyRead) Read();
                 else if ((int)m.WParam == HotkeySwitch) SwitchSource();
                 else Toggle();
             }
@@ -218,6 +222,7 @@ public static class ClaudeWEBg
                 if (c == CmdToggle) Toggle();
                 else if (c == CmdNext) NextWallpaper();
                 else if (c == CmdPeek) Peek();
+                else if (c == CmdRead) Read();
                 else if (c == CmdSwitch) SwitchSource();
                 else if (c == CmdExit) Quit();
                 else if (c == CmdAlready) tray.ShowBalloonTip(5000, AppName + "已经在运行", "右键托盘图标打开设置。", ToolTipIcon.Info);
@@ -253,7 +258,7 @@ public static class ClaudeWEBg
     static string appDir;
     static HostWindow host;
     static NotifyIcon tray;
-    static ToolStripMenuItem enabledItem, peekItem, followItem, mineItem;
+    static ToolStripMenuItem enabledItem, peekItem, readItem, followItem, mineItem;
     static bool switchKey;   // Ctrl+Alt+W was free to register
     static Timer rotateTimer;
     static Timer fadeTimer;  // runs only while a window is fading
@@ -281,6 +286,7 @@ public static class ClaudeWEBg
     static readonly StringBuilder nameBuf = new StringBuilder(1024);
     static bool enabled = true;
     static bool peeking;       // Claude fully see-through, to look at the wallpaper
+    static bool reading;       // Claude at the reading level, to read it more easily
     static string logPath;
 
     // Wallpaper Engine's window and what it plays. we is set once the window is a child of a background window.
@@ -359,6 +365,21 @@ public static class ClaudeWEBg
         return File.Exists(path) ? path : null;
     }
 
+    // The type of the wallpaper a preset builds on: a workshop item next to the preset's own folder. Empty when it is not there.
+    static string PresetBaseType(string presetFolder, string dependency)
+    {
+        try
+        {
+            var parent = Path.GetDirectoryName(presetFolder);
+            var pj = parent == null ? null : Path.Combine(parent, dependency, "project.json");
+            if (pj == null || !File.Exists(pj)) return "";
+            var json = new JavaScriptSerializer().DeserializeObject(File.ReadAllText(pj, Encoding.UTF8)) as Dictionary<string, object>;
+            object t;
+            return json != null && json.TryGetValue("type", out t) && t != null ? t.ToString().ToLowerInvariant() : "";
+        }
+        catch (Exception) { return ""; }
+    }
+
     static Wallpaper ReadProject(string folder, bool builtin)
     {
         var pj = Path.Combine(folder, "project.json");
@@ -369,9 +390,18 @@ public static class ClaudeWEBg
             if (json == null) return null;
             Func<string, string> s = k => { object v; return json.TryGetValue(k, out v) && v != null ? v.ToString() : ""; };
             var type = s("type").ToLowerInvariant();
+            string file;
+            if (json.ContainsKey("preset") && s("dependency").Length > 0)
+            {
+                // A preset is another wallpaper with saved settings: it names the wallpaper it builds on and usually has
+                // no type of its own. Wallpaper Engine plays it from the preset's own project.json, which is also what
+                // it writes to its config when a preset is on the desktop.
+                if (type.Length == 0) type = PresetBaseType(folder, s("dependency"));
+                file = pj;
+            }
+            else file = PlayFile(folder, type, s("file"));
             // Application wallpapers are programs of their own; only what Wallpaper Engine renders itself is played.
             if (type != "scene" && type != "video" && type != "web") return null;
-            var file = PlayFile(folder, type, s("file"));
             if (file == null) return null;
             var preview = s("preview");
             return new Wallpaper
@@ -559,15 +589,84 @@ public static class ClaudeWEBg
     // as it is; -control mute would silence every wallpaper. 50 is Wallpaper Engine's own default volume.
     const int WeDefaultVolume = 50;
 
-    static string VolumeArgs(int volume)
+    // Wallpaper Engine's own volume, plus the wallpaper's own volume sliders (see OwnVolumes) from the project in folder.
+    static string VolumeArgs(bool on, string folder)
     {
+        var json = new StringBuilder("{\"volume\":" + (on ? WeDefaultVolume : 0));
+        foreach (var kv in OwnVolumes(folder, on))
+            json.Append(",\"").Append(kv.Key).Append("\":").Append(kv.Value.ToString("R", CultureInfo.InvariantCulture));
+        json.Append('}');
         // Wallpaper Engine reads what lies between RAW~( and )~END from its command line as it stands, quotes included.
-        return "-control applyProperties -location \"" + PopoutTitle + "\" -properties RAW~({\"volume\":" + volume + "})~END";
+        return "-control applyProperties -location \"" + PopoutTitle + "\" -properties RAW~(" + json + ")~END";
+    }
+
+    static Dictionary<string, object> ReadJson(string path)
+    {
+        return File.Exists(path) ? new JavaScriptSerializer().DeserializeObject(File.ReadAllText(path, Encoding.UTF8)) as Dictionary<string, object> : null;
+    }
+
+    static bool Number(object o, out double v)
+    {
+        v = 0;
+        return o != null && double.TryParse(Convert.ToString(o, CultureInfo.InvariantCulture), NumberStyles.Float, CultureInfo.InvariantCulture, out v);
+    }
+
+    // Some wallpapers play sound of their own that Wallpaper Engine's "volume" does not reach (a web wallpaper's music,
+    // say) and give it sliders of their own: any slider whose name or label says volume. Off: each at its lowest.
+    // On: what a preset set it to, or else the wallpaper's default. A preset's sliders are its base wallpaper's.
+    static List<KeyValuePair<string, double>> OwnVolumes(string folder, bool on)
+    {
+        var found = new List<KeyValuePair<string, double>>();
+        if (string.IsNullOrEmpty(folder)) return found;
+        try
+        {
+            var json = ReadJson(Path.Combine(folder, "project.json"));
+            object presetValue, dependency;
+            Dictionary<string, object> preset = null;
+            if (json != null && json.TryGetValue("preset", out presetValue) && presetValue is Dictionary<string, object>
+                && json.TryGetValue("dependency", out dependency) && dependency != null)
+            {
+                preset = (Dictionary<string, object>)presetValue;
+                var parent = Path.GetDirectoryName(folder);
+                json = parent == null ? null : ReadJson(Path.Combine(parent, dependency.ToString(), "project.json"));
+            }
+            object general, props;
+            if (json == null || !json.TryGetValue("general", out general) || !(general is Dictionary<string, object>)
+                || !((Dictionary<string, object>)general).TryGetValue("properties", out props) || !(props is Dictionary<string, object>))
+                return found;
+            foreach (var kv in (Dictionary<string, object>)props)
+            {
+                var p = kv.Value as Dictionary<string, object>;
+                object type, text, value;
+                if (p == null || !Regex.IsMatch(kv.Key, "^[A-Za-z0-9_]+$") || kv.Key.Equals("volume", StringComparison.OrdinalIgnoreCase)) continue;
+                if (!p.TryGetValue("type", out type) || !"slider".Equals(type as string, StringComparison.OrdinalIgnoreCase)) continue;
+                var label = p.TryGetValue("text", out text) && text != null ? text.ToString() : "";
+                if (kv.Key.IndexOf("volume", StringComparison.OrdinalIgnoreCase) < 0
+                    && label.IndexOf("volume", StringComparison.OrdinalIgnoreCase) < 0 && label.IndexOf("音量", StringComparison.Ordinal) < 0) continue;
+                double v;
+                if (on)
+                {
+                    if (!(preset != null && preset.TryGetValue(kv.Key, out value) && Number(value, out v))
+                        && !(p.TryGetValue("value", out value) && Number(value, out v))) continue;
+                }
+                else if (!(p.TryGetValue("min", out value) && Number(value, out v))) v = 0;
+                found.Add(new KeyValuePair<string, double>(kv.Key, v));
+            }
+        }
+        catch (Exception ex) { Log("Could not read the wallpaper's own volume settings: " + ex.Message); }
+        return found;
     }
 
     // Sent as the window is taken in and twice more over the next seconds: a wallpaper still loading can miss it.
+    static string volumeArgs; // what is being sent, worked out once per wallpaper and setting
+
     static void SendVolume()
     {
+        var w = Find(weFile);
+        var folder = w != null ? w.Folder : weFile == null ? null : Path.GetDirectoryName(weFile);
+        volumeArgs = VolumeArgs(cfg.Sound, folder);
+        var own = volumeArgs.IndexOf(",\"", StringComparison.Ordinal);
+        if (own >= 0) Log("The wallpaper's own volume settings too: " + volumeArgs.Substring(own + 1).Replace("})~END", ""));
         volumeSends = 3;
         VolumeTick();
         volumeTimer.Start();
@@ -575,10 +674,10 @@ public static class ClaudeWEBg
 
     static void VolumeTick()
     {
-        if (volumeSends-- <= 0 || !Ready(Primary())) { volumeTimer.Stop(); return; }
+        if (volumeSends-- <= 0 || !Ready(Primary()) || volumeArgs == null) { volumeTimer.Stop(); return; }
         var exe = WeExe();
         if (exe == null) { volumeTimer.Stop(); return; }
-        try { Process.Start(new ProcessStartInfo(exe, VolumeArgs(cfg.Sound ? WeDefaultVolume : 0)) { UseShellExecute = false, CreateNoWindow = true }).Dispose(); }
+        try { Process.Start(new ProcessStartInfo(exe, volumeArgs) { UseShellExecute = false, CreateNoWindow = true }).Dispose(); }
         catch (Exception ex) { Log("Could not set the wallpaper's volume: " + ex.Message); volumeTimer.Stop(); }
     }
 
@@ -600,6 +699,9 @@ public static class ClaudeWEBg
             ShowWindow(we, 0);
             IntPtr result;
             SendMessageTimeout(we, WM_CLOSE, IntPtr.Zero, IntPtr.Zero, SMTO_ABORTIFHUNG, 2000, out result);
+            // Wallpaper Engine may take a moment to destroy it (a web wallpaper still loading takes longest), and the
+            // next window has the same name: never take this one in again.
+            weStale = we;
         }
         we = IntPtr.Zero;
         weFile = null;
@@ -688,6 +790,8 @@ public static class ClaudeWEBg
             {
                 followSkipped = desktop;
                 Log("Can't follow the desktop to " + desktop + ": not a scene, video or web wallpaper this can play");
+                if (tray != null) tray.ShowBalloonTip(8000, AppName, "桌面上这张（" + TitleOf(desktop) + "）放不到 Claude 后面：应用程序类壁纸，"
+                    + "或者是找不到原壁纸的预设。Claude 后面继续放上一张。", ToolTipIcon.Info);
             }
             return;
         }
@@ -833,6 +937,7 @@ public static class ClaudeWEBg
         string text = !enabled ? "已关闭（Ctrl+Alt+B）"
             : attached.Count == 0 ? "等待 Claude 窗口"
             : peeking ? "偷看中（Ctrl+Alt+K 或点一下壁纸回来）"
+            : reading ? "看清字中（Ctrl+Alt+J 回来）"
             : string.IsNullOrEmpty(cfg.Wallpaper) ? "还没选壁纸"
             : weOpening ? "正在打开：" + TitleOf(cfg.Wallpaper)
             : (cfg.FollowDesktop ? "跟着桌面：" : "我选的：") + TitleOf(cfg.Wallpaper);
@@ -891,6 +996,12 @@ public static class ClaudeWEBg
     static byte PeekAlpha(double peek, double normal)
     {
         return (byte)Math.Round(Math.Max(0, Math.Min(Math.Min(peek, normal), 1.0)) * 255);
+    }
+
+    // While reading: the reading level, never below what Claude shows otherwise.
+    static byte ReadAlpha(double read, double normal)
+    {
+        return ToAlpha(Math.Max(read, normal));
     }
 
     // Honours Windows' "Animation effects" setting: windows fade in, maximize and snap with it.
@@ -1144,7 +1255,33 @@ public static class ClaudeWEBg
         }
         PlaceBg(a, rect, rect);
         double normal = Focused(a) ? cfg.Focused : cfg.Unfocused;
-        SetAlpha(a, peeking ? PeekAlpha(cfg.Peek, normal) : ToAlpha(normal), true);
+        SetAlpha(a, peeking ? PeekAlpha(cfg.Peek, normal) : reading ? ReadAlpha(cfg.Read, normal) : ToAlpha(normal), true);
+    }
+
+    // Reading (Ctrl+Alt+J): the other way from a peek. Windows fades a window only as a whole, so the words cannot
+    // turn solid alone; Claude fades up to the reading level instead, and the wallpaper dims behind it. Stays on, in
+    // Claude and out of it, until pressed again or a peek starts.
+    static void Read()
+    {
+        if (reading) { StopReading(); SyncAll(); return; }
+        if (!enabled)
+        {
+            tray.ShowBalloonTip(3000, AppName, "壁纸关着，Claude 本来就是不透明的。", ToolTipIcon.Info);
+            return;
+        }
+        StopPeeking();
+        reading = true;
+        readItem.Checked = true;
+        UpdateTrayText();
+        SyncAll();
+    }
+
+    static void StopReading()
+    {
+        if (!reading) return;
+        reading = false;
+        if (readItem != null) readItem.Checked = false;
+        UpdateTrayText();
     }
 
     // Peek: Claude fades out completely so the whole wallpaper shows, and fades back on the next press, a
@@ -1163,6 +1300,7 @@ public static class ClaudeWEBg
         if (IsIconic(a.Target) || !IsWindowVisible(a.Target)) return;
         if (mouseHook == IntPtr.Zero) mouseHook = SetWindowsHookEx(WH_MOUSE_LL, mouseProc, GetModuleHandle(null), 0);
         if (mouseHook == IntPtr.Zero) Log("Could not watch the mouse; a click will not end the peek");
+        StopReading();
         peeking = true;
         peekItem.Checked = true;
         UpdateTrayText();
@@ -1408,6 +1546,9 @@ public static class ClaudeWEBg
         peekItem = new ToolStripMenuItem("偷看壁纸") { ShortcutKeyDisplayString = "Ctrl+Alt+K" };
         peekItem.Click += (s, e) => Peek();
         menu.Items.Add(peekItem);
+        readItem = new ToolStripMenuItem("看清字") { ShortcutKeyDisplayString = "Ctrl+Alt+J" };
+        readItem.Click += (s, e) => Read();
+        menu.Items.Add(readItem);
         menu.Items.Add(new ToolStripSeparator());
 
         // Where the wallpaper comes from: two choices, Ctrl+Alt+W switches between them.
@@ -1456,6 +1597,10 @@ public static class ClaudeWEBg
         menu.Items.Add(ChoiceMenu("偷看时的不透明度", new[] { "20%", "30%（字还看得清）", "40%", "0%（全透明，字也看不见）" },
             i => Math.Abs(cfg.Peek - peekLevels[i]) < 0.001,
             i => { cfg.Peek = peekLevels[i]; cfg.Save(); SyncAll(); }));
+        var readLevels = new[] { 0.7, 0.85, 1.0 };
+        menu.Items.Add(ChoiceMenu("看清字时的不透明度", new[] { "70%", "85%", "100%（完全不透明）" },
+            i => Math.Abs(cfg.Read - readLevels[i]) < 0.001,
+            i => { cfg.Read = readLevels[i]; cfg.Save(); SyncAll(); }));
         menu.Items.Add(new ToolStripSeparator());
 
         // Off by default: with the desktop playing the same wallpaper, its sound would come twice.
@@ -1490,7 +1635,7 @@ public static class ClaudeWEBg
     }
 
     // ClaudeWEBg.exe                 runs the background
-    // ClaudeWEBg.exe --toggle|--next  sends that to the running one (for other hotkey tools or a Stream Deck)
+    // ClaudeWEBg.exe --toggle|--peek|--read|--switch|--next  sends that to the running one (for other hotkey tools or a Stream Deck)
     // ClaudeWEBg.exe --restore        exits the running one, or makes Claude opaque if none runs (it was killed)
     [STAThread]
     public static int Main(string[] args)
@@ -1498,11 +1643,11 @@ public static class ClaudeWEBg
         string arg = args.Length > 0 ? args[0].TrimStart('-', '/').ToLowerInvariant() : "";
         if (arg == "") { Run(AppDomain.CurrentDomain.BaseDirectory); return 0; }
 
-        int cmd = arg == "toggle" ? CmdToggle : arg == "next" ? CmdNext : arg == "peek" ? CmdPeek : arg == "switch" ? CmdSwitch
-            : arg == "restore" || arg == "exit" ? CmdExit : 0;
+        int cmd = arg == "toggle" ? CmdToggle : arg == "next" ? CmdNext : arg == "peek" ? CmdPeek : arg == "read" ? CmdRead
+            : arg == "switch" ? CmdSwitch : arg == "restore" || arg == "exit" ? CmdExit : 0;
         if (cmd == 0)
         {
-            MessageBox.Show("用法：ClaudeWEBg.exe [--toggle | --peek | --switch | --next | --restore]", AppName);
+            MessageBox.Show("用法：ClaudeWEBg.exe [--toggle | --peek | --read | --switch | --next | --restore]", AppName);
             return 2;
         }
         var running = FindWindow(null, HostTitle);
@@ -1575,6 +1720,16 @@ public static class ClaudeWEBg
         volumeTimer.Tick += (s, e) => VolumeTick();
 
         RescanWallpapers();
+        // Following the desktop: start with what it shows now, rather than open the last one and switch a moment later.
+        if (cfg.FollowDesktop)
+        {
+            var now = CurrentDesktopWallpaper();
+            if (now != null && Find(now) != null && File.Exists(now) && !string.Equals(now, cfg.Wallpaper, StringComparison.OrdinalIgnoreCase))
+            {
+                cfg.Wallpaper = now;
+                cfg.Save();
+            }
+        }
         // First run: start with what Wallpaper Engine already shows on the main screen.
         if (string.IsNullOrEmpty(cfg.Wallpaper) || !File.Exists(cfg.Wallpaper))
         {
@@ -1591,7 +1746,10 @@ public static class ClaudeWEBg
         bool peekKey = RegisterHotKey(host.Handle, HotkeyPeek, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, (uint)Keys.K);
         if (!peekKey) peekItem.ShortcutKeyDisplayString = null;
         switchKey = RegisterHotKey(host.Handle, HotkeySwitch, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, (uint)Keys.W);
-        var taken = new[] { hotkey ? null : "Ctrl+Alt+B", peekKey ? null : "Ctrl+Alt+K", switchKey ? null : "Ctrl+Alt+W" }.Where(k => k != null).ToArray();
+        bool readKey = RegisterHotKey(host.Handle, HotkeyRead, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, (uint)Keys.J);
+        if (!readKey) readItem.ShortcutKeyDisplayString = null;
+        var taken = new[] { hotkey ? null : "Ctrl+Alt+B", peekKey ? null : "Ctrl+Alt+K", switchKey ? null : "Ctrl+Alt+W",
+            readKey ? null : "Ctrl+Alt+J" }.Where(k => k != null).ToArray();
         if (string.IsNullOrEmpty(cfg.Wallpaper))
             tray.ShowBalloonTip(8000, AppName, "没找到 Wallpaper Engine 的壁纸。装好 Wallpaper Engine 后，右键托盘图标「选壁纸」。", ToolTipIcon.Info);
         else if (firstRun)
