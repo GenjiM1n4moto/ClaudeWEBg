@@ -110,10 +110,21 @@ static class Tests
         File.WriteAllText(Path.Combine(folder, "settings.ini"), "sound=0\n");
         Check("sound can be turned off", !(bool)Field(LoadSettings(folder), "Sound"));
 
-        string muteArgs = (string)Call("VolumeArgs", false, null);
+        string muteArgs = (string)Call("VolumeArgs", "ClaudeWEBg", false, null);
         Check("mute goes to Claude's wallpaper window only",
             muteArgs == "-control applyProperties -location \"ClaudeWEBg\" -properties RAW~({\"volume\":0})~END");
-        Check("sound on uses Wallpaper Engine's default volume", ((string)Call("VolumeArgs", true, null)).Contains("RAW~({\"volume\":50})~END"));
+        Check("sound on uses Wallpaper Engine's default volume", ((string)Call("VolumeArgs", "ClaudeWEBg", true, null)).Contains("RAW~({\"volume\":50})~END"));
+        Check("each window's volume goes to its own wallpaper window",
+            ((string)Call("VolumeArgs", "ClaudeWEBg 2", false, null)).StartsWith("-control applyProperties -location \"ClaudeWEBg 2\" "));
+
+        File.WriteAllText(Path.Combine(folder, "settings.ini"), "maxWindows=2\n");
+        var limited = LoadSettings(folder);
+        Check("window limit read", (int)Field(limited, "MaxWindows") == 2);
+        SettingsType().GetMethod("Save").Invoke(limited, null);
+        Check("window limit kept", (int)Field(LoadSettings(folder), "MaxWindows") == 2);
+        File.WriteAllText(Path.Combine(folder, "settings.ini"), "maxWindows=-3\n");
+        Check("negative window limit means all", (int)Field(LoadSettings(folder), "MaxWindows") == 0);
+        Check("every window gets a wallpaper by default", (int)Field(fresh, "MaxWindows") == 0);
 
         // A web wallpaper with sliders of its own for its music and video, and a preset of it that set the music to 25.
         string ws = Path.Combine(dir, "volumes");
@@ -125,12 +136,12 @@ static class Tests
             "\"showVolume\":{\"type\":\"bool\",\"value\":true,\"text\":\"Show volume\"}}}}", "index.html");
         string presetDir = Project(ws, "preset", "{\"preset\":{\"MuiscVolume\":25},\"dependency\":\"base\"}");
         Check("mute turns the wallpaper's own volume sliders to their lowest",
-            (string)Call("VolumeArgs", false, Path.Combine(ws, "base")) ==
+            (string)Call("VolumeArgs", "ClaudeWEBg", false, Path.Combine(ws, "base")) ==
             "-control applyProperties -location \"ClaudeWEBg\" -properties RAW~({\"volume\":0,\"MuiscVolume\":0,\"VideoVolume\":0,\"bgmLevel\":5})~END");
         Check("a preset's sliders come from its base, sound on restores what the preset set",
-            ((string)Call("VolumeArgs", true, presetDir)).Contains("RAW~({\"volume\":50,\"MuiscVolume\":25,\"VideoVolume\":0,\"bgmLevel\":60})~END"));
+            ((string)Call("VolumeArgs", "ClaudeWEBg", true, presetDir)).Contains("RAW~({\"volume\":50,\"MuiscVolume\":25,\"VideoVolume\":0,\"bgmLevel\":60})~END"));
         Check("a wallpaper without sliders of its own: volume only",
-            ((string)Call("VolumeArgs", false, Path.Combine(dir, "nowhere"))).Contains("RAW~({\"volume\":0})~END"));
+            ((string)Call("VolumeArgs", "ClaudeWEBg", false, Path.Combine(dir, "nowhere"))).Contains("RAW~({\"volume\":0})~END"));
 
         Func<double, double, byte> read = (level, normal) => (byte)Call("ReadAlpha", level, normal);
         Check("reading raises Claude to the reading level", read(0.85, 0.4) == 217);
@@ -269,9 +280,28 @@ static class Tests
     {
         string config = "{\"?installdirectory\":\"x\",\"steamuser\":{\"general\":{\"wallpaperconfig\":{\"selectedwallpapers\":{" +
             "\"Monitor1\":{\"file\":\"D:/b/scene.pkg\"},\"Monitor0\":{\"file\":\"D:/Steam Library/steamapps/workshop/content/431960/9/scene.pkg\"}}}}}}";
-        Check("main screen's wallpaper read", (string)Call("DesktopWallpaper", config) == @"D:\Steam Library\steamapps\workshop\content\431960\9\scene.pkg");
+        Check("main screen's wallpaper read", (string)Call("DesktopWallpaper", config, null) == @"D:\Steam Library\steamapps\workshop\content\431960\9\scene.pkg");
         string other = "{\"u\":{\"general\":{\"wallpaperconfig\":{\"selectedwallpapers\":{\"Monitor2\":{\"file\":\"E:/w/v.mp4\"}}}}}}";
-        Check("first screen used when there is no Monitor0", (string)Call("DesktopWallpaper", other) == @"E:\w\v.mp4");
-        Check("nothing selected: null", Call("DesktopWallpaper", "{\"u\":{\"general\":{}}}") == null);
+        Check("first screen used when there is no Monitor0", (string)Call("DesktopWallpaper", other, null) == @"E:\w\v.mp4");
+        Check("nothing selected: null", Call("DesktopWallpaper", "{\"u\":{\"general\":{}}}", null) == null);
+
+        // Two screens: Wallpaper Engine maps each screen's device path (forward slashes) to its slot.
+        string two = "{\"u\":{\"general\":{\"user\":{\"monitormap\":{" +
+            "\"//?/DISPLAY#AAA1111#5&1&UID1#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}\":{\"location\":0}," +
+            "\"//?/DISPLAY#BBB2222#5&2&UID2#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}\":{\"location\":1}}}," +
+            "\"wallpaperconfig\":{\"selectedwallpapers\":{\"Monitor0\":{\"file\":\"D:/a/scene.pkg\"},\"Monitor1\":{\"file\":\"D:/b/index.html\"}}}}}}";
+        Check("second screen's wallpaper found by its device path",
+            (string)Call("DesktopWallpaper", two, @"\\?\DISPLAY#BBB2222#5&2&UID2#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}") == @"D:\b\index.html");
+        Check("device path matched ignoring case",
+            (string)Call("DesktopWallpaper", two, @"\\?\display#aaa1111#5&1&uid1#{E6F07B5F-EE97-4A90-B076-33F57BF4EAA7}") == @"D:\a\scene.pkg");
+        Check("a screen Wallpaper Engine doesn't know gets the main screen's",
+            (string)Call("DesktopWallpaper", two, @"\\?\DISPLAY#CCC3333#5&3&UID3#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}") == @"D:\a\scene.pkg");
+        Check("a screen without a map gets the main screen's", (string)Call("DesktopWallpaper", config, @"\\?\DISPLAY#BBB2222#x") == @"D:\Steam Library\steamapps\workshop\content\431960\9\scene.pkg");
+
+        Check("first window's wallpaper keeps the plain name", (string)Call("PopoutName", 1) == "ClaudeWEBg");
+        Check("next windows' wallpapers are numbered", (string)Call("PopoutName", 3) == "ClaudeWEBg 3");
+        Check("our wallpaper windows are recognized", (bool)Call("IsPopoutName", "ClaudeWEBg") && (bool)Call("IsPopoutName", "ClaudeWEBg 12"));
+        Check("other windows are not ours", !(bool)Call("IsPopoutName", "ClaudeWEBg x") && !(bool)Call("IsPopoutName", "My ClaudeWEBg 2")
+            && !(bool)Call("IsPopoutName", "ClaudeWEBg Host"));
     }
 }

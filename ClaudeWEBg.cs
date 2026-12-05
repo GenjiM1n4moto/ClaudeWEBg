@@ -20,9 +20,9 @@ using Timer = System.Windows.Forms.Timer;
 [assembly: AssemblyProduct("Claude WE background")]
 [assembly: AssemblyDescription("Plays a Wallpaper Engine wallpaper behind the Claude desktop window. Unofficial.")]
 [assembly: AssemblyCopyright("Copyright (c) 2026 NQK923 and ClaudeWEBg contributors, MIT License")]
-[assembly: AssemblyVersion("0.2.0.0")]
-[assembly: AssemblyFileVersion("0.2.0.0")]
-[assembly: AssemblyInformationalVersion("0.2.0")]
+[assembly: AssemblyVersion("0.3.0.0")]
+[assembly: AssemblyFileVersion("0.3.0.0")]
+[assembly: AssemblyInformationalVersion("0.3.0")]
 
 // Plays a Wallpaper Engine wallpaper behind the Claude desktop window and makes that window semi-transparent.
 // Wallpaper Engine renders the wallpaper itself, in a window it opens on request (its -playInWindow command);
@@ -45,6 +45,31 @@ public static class ClaudeWEBg
     [StructLayout(LayoutKind.Sequential)]
     struct MSLLHOOKSTRUCT { public int X, Y; public uint MouseData, Flags, Time; public IntPtr Extra; }
     struct POINT { public int X, Y; }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    struct MONITORINFOEX
+    {
+        public int Size;
+        public RECT Monitor, Work;
+        public uint Flags;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string Device;
+    }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    struct DISPLAY_DEVICE
+    {
+        public int Size;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string DeviceName;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string DeviceString;
+        public int StateFlags;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string DeviceID;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string DeviceKey;
+    }
+
+    [DllImport("user32.dll")] static extern IntPtr MonitorFromWindow(IntPtr h, uint flags);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern bool GetMonitorInfo(IntPtr monitor, ref MONITORINFOEX info);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern bool EnumDisplayDevices(string device, uint index, ref DISPLAY_DEVICE dd, uint flags);
+    const uint MONITOR_DEFAULTTONEAREST = 2, EDD_GET_DEVICE_INTERFACE_NAME = 1;
 
     [DllImport("user32.dll")] static extern bool EnumWindows(EnumWindowsProc proc, IntPtr lParam);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr h, StringBuilder name, int max);
@@ -147,6 +172,7 @@ public static class ClaudeWEBg
         public bool FollowDesktop;             // play whatever Wallpaper Engine shows on the main screen, switching with it
         public string Custom = "";             // the person's own pick, kept while following the desktop so Ctrl+Alt+W can go back to it
         public bool Sound;                     // off: the wallpaper behind Claude plays silent, its sound stays with the desktop
+        public int MaxWindows;                 // how many Claude windows get a wallpaper, the most recently used first; 0 = all
 
         public static Settings Load(string dir)
         {
@@ -170,6 +196,7 @@ public static class ClaudeWEBg
                     case "followDesktop": s.FollowDesktop = num && d != 0; break;
                     case "custom": s.Custom = v; break;
                     case "sound": s.Sound = num && d != 0; break;
+                    case "maxWindows": if (num) s.MaxWindows = Math.Max(0, (int)d); break;
                 }
             }
             if (!s.FollowDesktop && s.Custom == "") s.Custom = s.Wallpaper; // from before the switch: what plays is the own pick
@@ -187,7 +214,7 @@ public static class ClaudeWEBg
                     "wallpaper=" + Wallpaper,
                     "focused=" + f(Focused), "unfocused=" + f(Unfocused), "peek=" + f(Peek), "read=" + f(Read),
                     "rotateMinutes=" + RotateMinutes, "followDesktop=" + (FollowDesktop ? 1 : 0), "custom=" + Custom,
-                    "sound=" + (Sound ? 1 : 0) }, new UTF8Encoding(false));
+                    "sound=" + (Sound ? 1 : 0), "maxWindows=" + MaxWindows }, new UTF8Encoding(false));
                 if (System.IO.File.Exists(File)) System.IO.File.Replace(tmp, File, null);
                 else System.IO.File.Move(tmp, File);
             }
@@ -220,7 +247,7 @@ public static class ClaudeWEBg
             {
                 int c = (int)m.WParam;
                 if (c == CmdToggle) Toggle();
-                else if (c == CmdNext) NextWallpaper();
+                else if (c == CmdNext) { RescanWallpapers(); NextWallpaper(Current()); }
                 else if (c == CmdPeek) Peek();
                 else if (c == CmdRead) Read();
                 else if (c == CmdSwitch) SwitchSource();
@@ -252,6 +279,29 @@ public static class ClaudeWEBg
         public Rectangle Canvas = Rectangle.Empty; // where Wallpaper Engine's window is (its region shows Placed)
         public string Region;          // what its region was made for, so it is only remade when that changes
         public bool Rounded;           // Claude's window has rounded corners (Windows 11, not maximized or snapped)
+
+        // What this window plays and how it shows. Each Claude window has its own; a new one starts from the
+        // settings changed last (cfg), and a change made to one is kept there for the next.
+        public string Wallpaper = "";  // the file it plays: scene.pkg, a video, index.html or a preset's project.json
+        public string Custom = "";     // its own pick, kept while it follows the desktop so Ctrl+Alt+W can go back to it
+        public bool FollowDesktop;     // plays what Wallpaper Engine shows on the screen it is on
+        public double Focused, Unfocused, Peek, Read;
+        public int RotateMinutes;      // 0 = keeps its wallpaper
+        public int RotateDue;          // tick count: when rotation picks the next one
+        public bool Peeking;           // see-through, to look at the wallpaper
+        public bool Reading;           // at the reading level, to read it more easily
+        public long LastActive;        // when it was last the Claude window in front, to tell the current one
+        public bool Active;            // has a wallpaper (the most recently used ones, up to the window limit)
+
+        // Its own Wallpaper Engine window. Each has a name of its own, which is also where its volume is sent.
+        public string Popout;
+        public IntPtr We;              // set once the window is taken in
+        public string WeFile;          // what that window plays
+        public IntPtr WeStale;         // one of its windows asked to close: never taken in again
+        public int WeAskedAt = Environment.TickCount - ReopenAfterMs;
+        public bool WeOpening;
+        public string VolumeArgs;      // what is being sent, worked out once per wallpaper and setting
+        public int VolumeSends;
     }
 
     static Settings cfg;
@@ -265,7 +315,6 @@ public static class ClaudeWEBg
     static Timer holdTimer;  // runs only while an animation is being waited out
     static Timer openTimer;  // runs only while Wallpaper Engine is opening a wallpaper's window
     static Timer volumeTimer; // runs only while the volume is being sent again to a wallpaper that just opened
-    static int volumeSends;
     static SynchronizationContext ui;
     static readonly Random rng = new Random();
     // Windows 11 rounds window corners; Environment.OSVersion stops at Windows 8 without a manifest.
@@ -276,7 +325,7 @@ public static class ClaudeWEBg
     static IntPtr mouseHook;
     static int swallowUp;      // the button-up that belongs to a click already used to end a peek
 
-    // Only one Claude window gets the wallpaper: Wallpaper Engine draws it once, in one window.
+    // Every Claude main window, each with a Wallpaper Engine window of its own (up to the window limit).
     static readonly Dictionary<IntPtr, Attachment> attached = new Dictionary<IntPtr, Attachment>();
     static readonly Dictionary<uint, IntPtr[]> pidHooks = new Dictionary<uint, IntPtr[]>();
     // pid -> whether it is claude.exe, with the process's start time: Windows reuses pids, so an entry
@@ -285,16 +334,14 @@ public static class ClaudeWEBg
     static readonly Dictionary<uint, PidInfo> claudePids = new Dictionary<uint, PidInfo>();
     static readonly StringBuilder nameBuf = new StringBuilder(1024);
     static bool enabled = true;
-    static bool peeking;       // Claude fully see-through, to look at the wallpaper
-    static bool reading;       // Claude at the reading level, to read it more easily
     static string logPath;
-
-    // Wallpaper Engine's window and what it plays. we is set once the window is a child of a background window.
-    static IntPtr we;
-    static string weFile;
-    static IntPtr weStale;     // a window of ours left over from before, asked to close; never adopted
-    static int weAskedAt = Environment.TickCount - ReopenAfterMs;
-    static bool weOpening;
+    static long activeCount;   // counts the times a Claude window came to the front, for LastActive
+    static Attachment soundWindow; // the one window whose wallpaper may sound (the current one, when sound is on)
+    static readonly List<IntPtr> leftovers = new List<IntPtr>(); // windows of ours from before (this program was killed), asked to close
+    // Names whose wallpaper was still opening when its Claude window went (or lost its wallpaper to the window limit):
+    // that window is closed when it comes, and the name is not given out again until then. Name -> tick count.
+    static readonly Dictionary<string, int> abandoned = new Dictionary<string, int>();
+    static bool quitting;
     static bool weWarned;      // the "can't find Wallpaper Engine" note is shown once
 
     static List<Wallpaper> wallpapers = new List<Wallpaper>();
@@ -444,36 +491,51 @@ public static class ClaudeWEBg
         catch (Exception ex) { Log("Could not list wallpapers: " + ex.Message); }
     }
 
-    // What Wallpaper Engine shows on the main screen now, from its config.json; null when it can't be read.
-    static string DesktopWallpaper(string configJson)
+    static Dictionary<string, object> Child(Dictionary<string, object> d, string key)
+    {
+        object v;
+        return d != null && d.TryGetValue(key, out v) ? v as Dictionary<string, object> : null;
+    }
+
+    // What Wallpaper Engine shows on a screen, from its config.json. The screen is the device path Windows gives it
+    // (\\?\DISPLAY#...); Wallpaper Engine's monitormap keys it with forward slashes and gives its slot ("location"),
+    // and selectedwallpapers holds each slot's wallpaper as MonitorN. Without a screen, or one Wallpaper Engine does
+    // not know, the main screen's (Monitor0, else the first). Null when there is none.
+    static string DesktopWallpaper(string configJson, string screen)
     {
         var root = new JavaScriptSerializer { MaxJsonLength = int.MaxValue }.DeserializeObject(configJson) as Dictionary<string, object>;
         if (root == null) return null;
         foreach (var user in root.Values.OfType<Dictionary<string, object>>())
         {
-            object g, wc, sel, mon, file;
-            if (user.TryGetValue("general", out g) && g is Dictionary<string, object>
-                && ((Dictionary<string, object>)g).TryGetValue("wallpaperconfig", out wc) && wc is Dictionary<string, object>
-                && ((Dictionary<string, object>)wc).TryGetValue("selectedwallpapers", out sel) && sel is Dictionary<string, object>)
+            var general = Child(user, "general");
+            var monitors = Child(Child(general, "wallpaperconfig"), "selectedwallpapers");
+            if (monitors == null) continue;
+            object mon = null;
+            var map = Child(Child(general, "user"), "monitormap");
+            if (screen != null && map != null)
             {
-                var monitors = (Dictionary<string, object>)sel;
-                mon = monitors.ContainsKey("Monitor0") ? monitors["Monitor0"] : monitors.Values.FirstOrDefault();
-                if (mon is Dictionary<string, object> && ((Dictionary<string, object>)mon).TryGetValue("file", out file) && file is string)
-                    return Path.GetFullPath(((string)file).Replace('/', '\\'));
+                var key = screen.Replace('\\', '/');
+                var entry = map.FirstOrDefault(kv => string.Equals(kv.Key, key, StringComparison.OrdinalIgnoreCase)).Value as Dictionary<string, object>;
+                object location;
+                if (entry != null && entry.TryGetValue("location", out location) && location != null)
+                    monitors.TryGetValue("Monitor" + Convert.ToString(location, CultureInfo.InvariantCulture), out mon);
             }
+            if (mon == null) mon = monitors.ContainsKey("Monitor0") ? monitors["Monitor0"] : monitors.Values.FirstOrDefault();
+            object file;
+            if (mon is Dictionary<string, object> && ((Dictionary<string, object>)mon).TryGetValue("file", out file) && file is string)
+                return Path.GetFullPath(((string)file).Replace('/', '\\'));
         }
         return null;
     }
 
-    static string CurrentDesktopWallpaper()
+    // The device path of the screen a window is mostly on, as Wallpaper Engine keys its monitormap; null when unknown.
+    static string ScreenDevice(IntPtr h)
     {
-        try
-        {
-            var dir = WeInstallDir();
-            var cfgFile = dir == null ? null : Path.Combine(dir, "config.json");
-            return cfgFile != null && File.Exists(cfgFile) ? DesktopWallpaper(File.ReadAllText(cfgFile, Encoding.UTF8)) : null;
-        }
-        catch (Exception ex) { Log("Could not read Wallpaper Engine's config: " + ex.Message); return null; }
+        var mon = MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST);
+        var info = new MONITORINFOEX { Size = Marshal.SizeOf(typeof(MONITORINFOEX)) };
+        if (mon == IntPtr.Zero || !GetMonitorInfo(mon, ref info)) return null;
+        var dd = new DISPLAY_DEVICE { Size = Marshal.SizeOf(typeof(DISPLAY_DEVICE)) };
+        return EnumDisplayDevices(info.Device, 0, ref dd, EDD_GET_DEVICE_INTERFACE_NAME) && !string.IsNullOrEmpty(dd.DeviceID) ? dd.DeviceID : null;
     }
 
     static Wallpaper Find(string file)
@@ -492,39 +554,58 @@ public static class ClaudeWEBg
 
     static bool Ready(Attachment a)
     {
-        return a != null && we != IntPtr.Zero && IsWindow(we);
+        return a != null && a.We != IntPtr.Zero && IsWindow(a.We);
     }
 
-    static Attachment Primary() { return attached.Values.FirstOrDefault(); }
-
-    // A window Wallpaper Engine opened under our name, other than the one in use and one already asked to close.
-    static IntPtr FindPopout()
+    // The current Claude window: the one in front, else the one used last. Peek, reading, Ctrl+Alt+W, the opacities
+    // and the wallpaper picked in the tray menu all act on it.
+    static Attachment Current()
     {
-        IntPtr found = IntPtr.Zero;
+        return FocusedWindow() ?? attached.Values.OrderByDescending(a => a.LastActive).FirstOrDefault();
+    }
+
+    // The name a window's wallpaper plays under: the first keeps the plain name, the next ones are numbered.
+    static string PopoutName(int n) { return n <= 1 ? PopoutTitle : PopoutTitle + " " + n; }
+
+    static bool IsPopoutName(string title) { return Regex.IsMatch(title, "^" + Regex.Escape(PopoutTitle) + "( [0-9]+)?$"); }
+
+    static string FreePopoutName()
+    {
+        for (int n = 1; ; n++)
+        {
+            var name = PopoutName(n);
+            if (!attached.Values.Any(a => a.Popout == name) && !abandoned.ContainsKey(name)) return name;
+        }
+    }
+
+    // A window Wallpaper Engine opened under one of our names (one name, or any of ours when name is null), other
+    // than those in use and those already asked to close.
+    static List<IntPtr> FindPopouts(string name)
+    {
+        var found = new List<IntPtr>();
         var cls = new StringBuilder(64);
         var title = new StringBuilder(64);
         EnumWindows((h, l) =>
         {
-            if (h == weStale || h == we) return true;
+            if (leftovers.Contains(h) || attached.Values.Any(a => h == a.We || h == a.WeStale)) return true;
             cls.Length = 0; GetClassName(h, cls, cls.Capacity);
             if (cls.ToString() != PopoutClass) return true;
             title.Length = 0; GetWindowText(h, title, title.Capacity);
-            if (title.ToString() != PopoutTitle) return true;
-            found = h;
-            return false;
+            if (name != null ? title.ToString() != name : !IsPopoutName(title.ToString())) return true;
+            found.Add(h);
+            return true;
         }, IntPtr.Zero);
         return found;
     }
 
-    // Asks Wallpaper Engine to play the chosen wallpaper in a window of its own; openTimer then takes the
-    // window in when it appears. Nothing happens while there is no Claude window or the background is off.
-    static void OpenWallpaper()
+    // Asks Wallpaper Engine to play the window's wallpaper in a window of its own; openTimer then takes that window
+    // in when it appears. Nothing happens while the background is off or the window is past the window limit.
+    static void OpenWallpaper(Attachment a)
     {
-        var a = Primary();
-        if (a == null || !enabled || string.IsNullOrEmpty(cfg.Wallpaper)) return;
-        if (Ready(a) && string.Equals(weFile, cfg.Wallpaper, StringComparison.OrdinalIgnoreCase)) return;
-        CloseWallpaper();
-        if (!File.Exists(cfg.Wallpaper)) { Log("Wallpaper file is gone: " + cfg.Wallpaper); return; }
+        if (a == null || !enabled || !a.Active || string.IsNullOrEmpty(a.Wallpaper)) return;
+        if (Ready(a) && string.Equals(a.WeFile, a.Wallpaper, StringComparison.OrdinalIgnoreCase)) return;
+        CloseWallpaper(a);
+        if (!File.Exists(a.Wallpaper)) { Log("Wallpaper file is gone: " + a.Wallpaper); return; }
         var exe = WeExe();
         if (exe == null)
         {
@@ -533,37 +614,48 @@ public static class ClaudeWEBg
             weWarned = true;
             return;
         }
-        // A window of ours left from before (this program was killed): close it, and never take it in.
-        var stale = FindPopout();
-        if (stale != IntPtr.Zero) { weStale = stale; PostMessage(stale, WM_CLOSE, IntPtr.Zero, IntPtr.Zero); }
+        // A window under this name left from before (this program was killed): close it, and never take it in.
+        foreach (var stale in FindPopouts(a.Popout)) { leftovers.Add(stale); PostMessage(stale, WM_CLOSE, IntPtr.Zero, IntPtr.Zero); }
 
         var size = a.Last.IsEmpty ? Screen.PrimaryScreen.WorkingArea.Size : a.Last.Size;
-        string args = "-control openWallpaper -file \"" + cfg.Wallpaper + "\" -playInWindow \"" + PopoutTitle
+        string args = "-control openWallpaper -file \"" + a.Wallpaper + "\" -playInWindow \"" + a.Popout
             + "\" -width " + size.Width + " -height " + size.Height;
         try { Process.Start(new ProcessStartInfo(exe, args) { UseShellExecute = false, CreateNoWindow = true }).Dispose(); }
         catch (Exception ex) { Log("Could not start Wallpaper Engine: " + ex.Message); return; }
-        Log("Asked Wallpaper Engine to play " + cfg.Wallpaper);
-        weFile = cfg.Wallpaper;
-        weAskedAt = Environment.TickCount;
-        weOpening = true;
+        Log("Asked Wallpaper Engine to play " + a.Wallpaper + " as " + a.Popout);
+        a.WeFile = a.Wallpaper;
+        a.WeAskedAt = Environment.TickCount;
+        a.WeOpening = true;
         openTimer.Start();
         UpdateTrayText();
     }
 
     static void OpenTick()
     {
-        var a = Primary();
-        if (a == null || !enabled) { openTimer.Stop(); weOpening = false; return; }
-        var h = FindPopout();
-        if (h != IntPtr.Zero) { openTimer.Stop(); weOpening = false; Adopt(a, h); return; }
-        if (unchecked(Environment.TickCount - weAskedAt) > OpenTimeoutMs)
+        bool waiting = false;
+        foreach (var kv in abandoned.ToList())
         {
-            openTimer.Stop();
-            weOpening = false;
-            Log("Wallpaper Engine did not open a window for " + weFile);
-            tray.ShowBalloonTip(6000, AppName, "Wallpaper Engine 没有打开这张壁纸。确认 Wallpaper Engine 在运行，或换一张试试。", ToolTipIcon.Warning);
-            UpdateTrayText();
+            foreach (var h in FindPopouts(kv.Key)) { leftovers.Add(h); PostMessage(h, WM_CLOSE, IntPtr.Zero, IntPtr.Zero); }
+            if (unchecked(Environment.TickCount - kv.Value) > OpenTimeoutMs) abandoned.Remove(kv.Key);
+            else waiting = true;
         }
+        foreach (var a in attached.Values.ToList())
+        {
+            if (!a.WeOpening) continue;
+            if (!enabled || !a.Active) { a.WeOpening = false; continue; }
+            var h = FindPopouts(a.Popout).FirstOrDefault();
+            if (h != IntPtr.Zero) { a.WeOpening = false; Adopt(a, h); continue; }
+            if (unchecked(Environment.TickCount - a.WeAskedAt) > OpenTimeoutMs)
+            {
+                a.WeOpening = false;
+                Log("Wallpaper Engine did not open a window for " + a.WeFile);
+                tray.ShowBalloonTip(6000, AppName, "Wallpaper Engine 没有打开这张壁纸。确认 Wallpaper Engine 在运行，或换一张试试。", ToolTipIcon.Warning);
+                UpdateTrayText();
+                continue;
+            }
+            waiting = true;
+        }
+        if (!waiting) openTimer.Stop();
     }
 
     // Turns Wallpaper Engine's window into a plain backdrop: no frame, no taskbar or Alt+Tab entry, never
@@ -575,13 +667,13 @@ public static class ClaudeWEBg
         SetWindowLong(h, GWL_STYLE, WS_POPUP | WS_CLIPSIBLINGS | WS_DISABLED);
         SetWindowLong(h, GWL_EXSTYLE, (GetWindowLong(h, GWL_EXSTYLE) | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE) & ~WS_EX_APPWINDOW);
         SetWindowPos(h, IntPtr.Zero, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
-        we = h;
+        a.We = h;
         a.Placed = a.Canvas = Rectangle.Empty;
         a.Region = null;
-        Log("Playing " + weFile + " behind Claude");
+        Log("Playing " + a.WeFile + " behind Claude window 0x" + a.Target.ToInt64().ToString("X"));
         UpdateTrayText();
         Sync(a); // ready now: the wallpaper comes in and Claude fades to its opacity
-        SendVolume();
+        SendVolume(a);
     }
 
     // Wallpaper Engine plays a wallpaper's sound in its window too, on top of the desktop's own copy. The window
@@ -589,15 +681,16 @@ public static class ClaudeWEBg
     // as it is; -control mute would silence every wallpaper. 50 is Wallpaper Engine's own default volume.
     const int WeDefaultVolume = 50;
 
-    // Wallpaper Engine's own volume, plus the wallpaper's own volume sliders (see OwnVolumes) from the project in folder.
-    static string VolumeArgs(bool on, string folder)
+    // Wallpaper Engine's own volume, plus the wallpaper's own volume sliders (see OwnVolumes) from the project in folder,
+    // for the window playing under the name location.
+    static string VolumeArgs(string location, bool on, string folder)
     {
         var json = new StringBuilder("{\"volume\":" + (on ? WeDefaultVolume : 0));
         foreach (var kv in OwnVolumes(folder, on))
             json.Append(",\"").Append(kv.Key).Append("\":").Append(kv.Value.ToString("R", CultureInfo.InvariantCulture));
         json.Append('}');
         // Wallpaper Engine reads what lies between RAW~( and )~END from its command line as it stands, quotes included.
-        return "-control applyProperties -location \"" + PopoutTitle + "\" -properties RAW~(" + json + ")~END";
+        return "-control applyProperties -location \"" + location + "\" -properties RAW~(" + json + ")~END";
     }
 
     static Dictionary<string, object> ReadJson(string path)
@@ -658,27 +751,48 @@ public static class ClaudeWEBg
     }
 
     // Sent as the window is taken in and twice more over the next seconds: a wallpaper still loading can miss it.
-    static string volumeArgs; // what is being sent, worked out once per wallpaper and setting
-
-    static void SendVolume()
+    // With sound on, only the current window's wallpaper sounds: several at once would play over each other.
+    static void SendVolume(Attachment a)
     {
-        var w = Find(weFile);
-        var folder = w != null ? w.Folder : weFile == null ? null : Path.GetDirectoryName(weFile);
-        volumeArgs = VolumeArgs(cfg.Sound, folder);
-        var own = volumeArgs.IndexOf(",\"", StringComparison.Ordinal);
-        if (own >= 0) Log("The wallpaper's own volume settings too: " + volumeArgs.Substring(own + 1).Replace("})~END", ""));
-        volumeSends = 3;
+        if (a == null || !Ready(a)) return;
+        var w = Find(a.WeFile);
+        var folder = w != null ? w.Folder : a.WeFile == null ? null : Path.GetDirectoryName(a.WeFile);
+        bool sound = cfg.Sound && a == soundWindow;
+        a.VolumeArgs = VolumeArgs(a.Popout, sound, folder);
+        var own = a.VolumeArgs.IndexOf(",\"", StringComparison.Ordinal);
+        if (own >= 0) Log("The wallpaper's own volume settings too: " + a.VolumeArgs.Substring(own + 1).Replace("})~END", ""));
+        a.VolumeSends = 3;
         VolumeTick();
         volumeTimer.Start();
     }
 
+    // Sent as a window is taken in and twice more over the next seconds: a wallpaper still loading can miss it.
     static void VolumeTick()
     {
-        if (volumeSends-- <= 0 || !Ready(Primary()) || volumeArgs == null) { volumeTimer.Stop(); return; }
+        bool more = false;
         var exe = WeExe();
-        if (exe == null) { volumeTimer.Stop(); return; }
-        try { Process.Start(new ProcessStartInfo(exe, volumeArgs) { UseShellExecute = false, CreateNoWindow = true }).Dispose(); }
-        catch (Exception ex) { Log("Could not set the wallpaper's volume: " + ex.Message); volumeTimer.Stop(); }
+        foreach (var a in attached.Values.ToList())
+        {
+            if (a.VolumeSends <= 0) continue;
+            a.VolumeSends--;
+            if (exe == null || !Ready(a) || a.VolumeArgs == null) { a.VolumeSends = 0; continue; }
+            try { Process.Start(new ProcessStartInfo(exe, a.VolumeArgs) { UseShellExecute = false, CreateNoWindow = true }).Dispose(); }
+            catch (Exception ex) { Log("Could not set the wallpaper's volume: " + ex.Message); a.VolumeSends = 0; continue; }
+            if (a.VolumeSends > 0) more = true;
+        }
+        if (!more) volumeTimer.Stop();
+    }
+
+    // The sound goes with the current window: the one it leaves is muted, the one it comes to sounds.
+    static void MoveSound()
+    {
+        var cur = Current();
+        if (cur == soundWindow) return;
+        var old = soundWindow;
+        soundWindow = cur;
+        if (!cfg.Sound) return;
+        if (old != null && attached.ContainsKey(old.Target)) SendVolume(old);
+        SendVolume(cur);
     }
 
     static void SetSound(bool on)
@@ -686,107 +800,211 @@ public static class ClaudeWEBg
         cfg.Sound = on;
         cfg.Save();
         Log(on ? "Sound on behind Claude" : "Sound off behind Claude");
-        SendVolume();
+        soundWindow = Current();
+        foreach (var a in attached.Values.ToList()) SendVolume(a);
     }
 
-    // Asks Wallpaper Engine to close its window, waiting a moment for it to do so.
-    static void CloseWallpaper()
+    // A window gives up its wallpaper for good (it closed, or went past the window limit): one still opening is
+    // closed when it comes.
+    static void DropWallpaper(Attachment a)
     {
-        openTimer.Stop();
-        weOpening = false;
-        if (we != IntPtr.Zero && IsWindow(we))
+        if (a.WeOpening)
         {
-            ShowWindow(we, 0);
+            abandoned[a.Popout] = Environment.TickCount;
+            if (openTimer != null) openTimer.Start();
+        }
+        CloseWallpaper(a);
+    }
+
+    // Asks Wallpaper Engine to close a window's wallpaper, waiting a moment for it to do so.
+    static void CloseWallpaper(Attachment a)
+    {
+        a.WeOpening = false;
+        if (a.We != IntPtr.Zero && IsWindow(a.We))
+        {
+            ShowWindow(a.We, 0);
             IntPtr result;
-            SendMessageTimeout(we, WM_CLOSE, IntPtr.Zero, IntPtr.Zero, SMTO_ABORTIFHUNG, 2000, out result);
+            SendMessageTimeout(a.We, WM_CLOSE, IntPtr.Zero, IntPtr.Zero, SMTO_ABORTIFHUNG, 2000, out result);
             // Wallpaper Engine may take a moment to destroy it (a web wallpaper still loading takes longest), and the
             // next window has the same name: never take this one in again.
-            weStale = we;
+            a.WeStale = a.We;
         }
-        we = IntPtr.Zero;
-        weFile = null;
+        a.We = IntPtr.Zero;
+        a.WeFile = null;
+        a.VolumeSends = 0;
     }
 
-    static void SetWallpaper(string file)
+    static bool SameFile(string x, string y) { return string.Equals(x, y, StringComparison.OrdinalIgnoreCase); }
+
+    static void SetWallpaper(Attachment a, string file)
     {
+        a.Wallpaper = file;
         cfg.Wallpaper = file;
         cfg.Save();
-        UpdateIcon();
-        if (Primary() != null && enabled) OpenWallpaper(); // the old one fades out, the new one in
+        if (a == Current()) UpdateIcon();
+        if (enabled) OpenWallpaper(a); // the old one fades out, the new one in
         UpdateTrayText();
     }
 
-    static void NextWallpaper()
+    static void NextWallpaper(Attachment a)
     {
-        var others = wallpapers.Where(w => !string.Equals(w.File, cfg.Wallpaper, StringComparison.OrdinalIgnoreCase)).ToList();
-        if (others.Count > 0) PickWallpaper(others[rng.Next(others.Count)].File);
+        if (a == null) return;
+        var others = wallpapers.Where(w => !SameFile(w.File, a.Wallpaper)).ToList();
+        if (others.Count > 0) PickWallpaper(a, others[rng.Next(others.Count)].File);
     }
 
-    // The person's own pick (from the list, a random one, rotation): played, remembered as theirs, and the desktop no longer followed.
-    static void PickWallpaper(string file)
+    // The person's own pick for a window (from the list, a random one, rotation): played, remembered as its own, and
+    // the desktop no longer followed there.
+    static void PickWallpaper(Attachment a, string file)
     {
-        cfg.FollowDesktop = false;
-        cfg.Custom = file;
-        SetWallpaper(file);
+        if (a == null) { cfg.FollowDesktop = false; cfg.Custom = cfg.Wallpaper = file; cfg.Save(); UpdateIcon(); return; }
+        a.FollowDesktop = cfg.FollowDesktop = false;
+        a.Custom = cfg.Custom = file;
+        SetWallpaper(a, file);
     }
 
-    static bool HasCustom() { return !string.IsNullOrEmpty(cfg.Custom) && File.Exists(cfg.Custom); }
+    static bool HasCustom(Attachment a) { return a != null && !string.IsNullOrEmpty(a.Custom) && File.Exists(a.Custom); }
 
-    // Ctrl+Alt+W: between the desktop's wallpaper and the person's own pick.
+    // Whether the current window follows the desktop (the setting changed last when there is no Claude window).
+    static bool Following()
+    {
+        var c = Current();
+        return c != null ? c.FollowDesktop : cfg.FollowDesktop;
+    }
+
+    // An opacity changed from the menu: kept for new windows, and the current window shows it at once.
+    static void Saved(Attachment a)
+    {
+        cfg.Save();
+        if (a != null) Sync(a);
+    }
+
+    // Ctrl+Alt+W, for the current window: between the desktop's wallpaper and its own pick.
     static void SwitchSource()
     {
-        if (!cfg.FollowDesktop) { SetFollowDesktop(true); return; }
-        if (!HasCustom())
+        var a = Current();
+        if (a == null) { tray.ShowBalloonTip(3000, AppName, "没找到 Claude 窗口。", ToolTipIcon.Info); return; }
+        if (!a.FollowDesktop) { SetFollowDesktop(a, true); return; }
+        if (!HasCustom(a))
         {
-            tray.ShowBalloonTip(5000, AppName, "还没有自己选过壁纸：右键托盘图标，在「选壁纸」里挑一张。", ToolTipIcon.Info);
+            tray.ShowBalloonTip(5000, AppName, "这个窗口还没有自己选过壁纸：右键托盘图标，在「选壁纸」里挑一张。", ToolTipIcon.Info);
             return;
         }
-        SetFollowDesktop(false);
-        SetWallpaper(cfg.Custom);
+        SetFollowDesktop(a, false);
+        SetWallpaper(a, a.Custom);
     }
 
-    static void ConfigureRotation()
+    static void ConfigureRotation(Attachment a)
     {
-        rotateTimer.Stop();
-        if (cfg.RotateMinutes > 0) { rotateTimer.Interval = cfg.RotateMinutes * 60000; rotateTimer.Start(); }
+        a.RotateDue = Environment.TickCount + a.RotateMinutes * 60000;
+    }
+
+    // Every 30 seconds: windows whose rotation is due move on to a random wallpaper of their own.
+    static void RotateTick()
+    {
+        if (!enabled) return;
+        int now = Environment.TickCount;
+        foreach (var a in attached.Values.ToList())
+            if (a.RotateMinutes > 0 && a.Active && unchecked(now - a.RotateDue) >= 0)
+            {
+                ConfigureRotation(a);
+                RescanWallpapers();
+                NextWallpaper(a);
+            }
+    }
+
+    static void SetRotation(Attachment a, int minutes)
+    {
+        cfg.RotateMinutes = minutes;
+        if (a != null)
+        {
+            if (minutes > 0 && a.FollowDesktop) SetFollowDesktop(a, false);
+            a.RotateMinutes = minutes;
+            ConfigureRotation(a);
+        }
+        cfg.Save();
     }
 
     // A choice of the person's own (a wallpaper, a random one, rotation) ends following the desktop; following ends rotation.
-    static void SetFollowDesktop(bool on)
+    static void SetFollowDesktop(Attachment a, bool on)
     {
-        cfg.FollowDesktop = on;
-        if (on) { cfg.RotateMinutes = 0; ConfigureRotation(); }
+        a.FollowDesktop = cfg.FollowDesktop = on;
+        if (on) a.RotateMinutes = cfg.RotateMinutes = 0;
+        if (!on && !HasCustom(a)) a.Custom = a.Wallpaper; // what plays becomes its own pick
+        cfg.Custom = a.Custom;
         cfg.Save();
-        if (on) FollowDesktop(true);
+        if (on) { var config = ReadWeConfig(); if (config != null) Follow(a, config); }
         UpdateTrayText();
     }
 
     static string weConfigFile;      // Wallpaper Engine's config.json, found once
-    static DateTime desktopStamp;    // its write time when the main screen's wallpaper was last read
-    static string followSkipped;     // a desktop wallpaper already logged as one this can't play
+    static DateTime configStamp;     // its write time when it was last read
+    static string configText;
+    static readonly Dictionary<string, string> desktopByScreen = new Dictionary<string, string>(); // worked out from configText
+    static string followSkipped;     // a desktop wallpaper already shown as one this can't play
+    static string rescannedFor;      // a desktop wallpaper the list was already rescanned for
 
-    // Wallpaper Engine rewrites its config.json when the main screen's wallpaper changes, so only a new write time is read.
-    static void FollowDesktop(bool now)
+    // Wallpaper Engine's config.json, read again only when it changed (and a second after, so it is written whole).
+    static string ReadWeConfig()
     {
-        if (!cfg.FollowDesktop) return;
         if (weConfigFile == null)
         {
             var dir = WeInstallDir();
-            if (dir == null) return;
+            if (dir == null) return null;
             weConfigFile = Path.Combine(dir, "config.json");
         }
-        DateTime stamp;
-        try { stamp = File.Exists(weConfigFile) ? File.GetLastWriteTimeUtc(weConfigFile) : DateTime.MinValue; }
-        catch (Exception) { return; }
-        if (!now && stamp == desktopStamp) return;
-        if (!now && (DateTime.UtcNow - stamp).TotalMilliseconds < 1000) return; // let Wallpaper Engine finish writing it
-        desktopStamp = stamp;
-        var desktop = CurrentDesktopWallpaper();
-        if (desktop == null || string.Equals(desktop, cfg.Wallpaper, StringComparison.OrdinalIgnoreCase)) return;
-        if (Find(desktop) == null) RescanWallpapers(); // a new subscription
+        try
+        {
+            var stamp = File.Exists(weConfigFile) ? File.GetLastWriteTimeUtc(weConfigFile) : DateTime.MinValue;
+            if (stamp != configStamp && (DateTime.UtcNow - stamp).TotalMilliseconds >= 1000)
+            {
+                configText = stamp == DateTime.MinValue ? null : File.ReadAllText(weConfigFile, Encoding.UTF8);
+                configStamp = stamp;
+                desktopByScreen.Clear();
+            }
+        }
+        catch (Exception ex) { Log("Could not read Wallpaper Engine's config: " + ex.Message); }
+        return configText;
+    }
+
+    // What Wallpaper Engine shows on a screen (null: the main one), from the config it last wrote.
+    static string DesktopFor(string config, string screen)
+    {
+        if (config == null) return null;
+        string file;
+        var key = screen ?? "";
+        if (desktopByScreen.TryGetValue(key, out file)) return file;
+        try { file = DesktopWallpaper(config, screen); }
+        catch (Exception ex) { Log("Could not read Wallpaper Engine's config: " + ex.Message); file = null; }
+        desktopByScreen[key] = file;
+        return file;
+    }
+
+    // What Wallpaper Engine shows on the screen a window is on; the main screen's without a window.
+    static string DesktopWallpaperOf(Attachment a)
+    {
+        return DesktopFor(ReadWeConfig(), a == null ? null : ScreenDevice(a.Target));
+    }
+
+    // Every 2 seconds: each window that follows the desktop plays what Wallpaper Engine shows on the screen it is on.
+    // Wallpaper Engine rewrites its config.json when a screen's wallpaper changes, and a window may have moved to
+    // another screen; one being dragged waits until it is let go.
+    static void FollowDesktop()
+    {
+        var config = ReadWeConfig();
+        if (config == null) return;
+        foreach (var a in attached.Values.ToList())
+            if (a.FollowDesktop && !a.Moving && IsWindow(a.Target) && !IsIconic(a.Target)) Follow(a, config);
+    }
+
+    static void Follow(Attachment a, string config)
+    {
+        var desktop = DesktopFor(config, ScreenDevice(a.Target));
+        if (desktop == null || SameFile(desktop, a.Wallpaper)) return;
+        if (Find(desktop) == null && !SameFile(desktop, rescannedFor)) { rescannedFor = desktop; RescanWallpapers(); } // a new subscription
         if (Find(desktop) == null || !File.Exists(desktop))
         {
-            if (!string.Equals(desktop, followSkipped, StringComparison.OrdinalIgnoreCase))
+            if (!SameFile(desktop, followSkipped))
             {
                 followSkipped = desktop;
                 Log("Can't follow the desktop to " + desktop + ": not a scene, video or web wallpaper this can play");
@@ -795,8 +1013,8 @@ public static class ClaudeWEBg
             }
             return;
         }
-        Log("Following the desktop to " + desktop);
-        SetWallpaper(desktop);
+        Log("Following the desktop to " + desktop + " behind Claude window 0x" + a.Target.ToInt64().ToString("X"));
+        SetWallpaper(a, desktop);
     }
 
     // ---------------- Claude's windows ----------------
@@ -855,8 +1073,7 @@ public static class ClaudeWEBg
             // Killed during a peek: Claude was click-through too. Its own windows never are.
             SetWindowLong(h, GWL_EXSTYLE, GetWindowLong(h, GWL_EXSTYLE) & ~WS_EX_TRANSPARENT);
         }
-        var left = FindPopout();
-        if (left != IntPtr.Zero) PostMessage(left, WM_CLOSE, IntPtr.Zero, IntPtr.Zero);
+        foreach (var left in FindPopouts(null)) PostMessage(left, WM_CLOSE, IntPtr.Zero, IntPtr.Zero);
     }
 
     static void Log(string message)
@@ -889,12 +1106,36 @@ public static class ClaudeWEBg
                 SetLayeredWindowAttributes(a.Target, 0, 255, LWA_ALPHA);
                 SetWindowLong(a.Target, GWL_EXSTYLE, a.OriginalExStyle);
             }
-        if (we != IntPtr.Zero && IsWindow(we)) PostMessage(we, WM_CLOSE, IntPtr.Zero, IntPtr.Zero);
+        foreach (var a in all)
+            if (a.We != IntPtr.Zero && IsWindow(a.We)) PostMessage(a.We, WM_CLOSE, IntPtr.Zero, IntPtr.Zero);
     }
 
+    // A Claude window found: it gets the settings changed last, and the desktop wallpaper of its own screen when it
+    // follows the desktop, so it opens with that instead of switching to it a moment later.
     static void Attach(IntPtr h)
     {
-        var a = new Attachment { Target = h };
+        Add(h);
+        Activated(); // opens its wallpaper, or closes the one of the window used longest ago when past the limit
+        SyncAll();
+    }
+
+    // Takes a Claude window in, opaque and with no wallpaper yet: Activated then decides which windows get one, so
+    // several found at once (at start) don't open wallpapers only to close them again.
+    static void Add(IntPtr h)
+    {
+        var a = new Attachment
+        {
+            Target = h, Popout = FreePopoutName(),
+            Wallpaper = cfg.Wallpaper, Custom = cfg.Custom, FollowDesktop = cfg.FollowDesktop,
+            Focused = cfg.Focused, Unfocused = cfg.Unfocused, Peek = cfg.Peek, Read = cfg.Read,
+            RotateMinutes = cfg.RotateMinutes, LastActive = ++activeCount,
+        };
+        ConfigureRotation(a);
+        if (a.FollowDesktop)
+        {
+            var desktop = DesktopFor(ReadWeConfig(), ScreenDevice(h));
+            if (desktop != null && Find(desktop) != null && File.Exists(desktop)) a.Wallpaper = desktop;
+        }
         GetWindowThreadProcessId(h, out a.Pid);
         a.OriginalExStyle = GetWindowLong(h, GWL_EXSTYLE);
         SetWindowLong(h, GWL_EXSTYLE, a.OriginalExStyle | WS_EX_LAYERED);
@@ -906,10 +1147,7 @@ public static class ClaudeWEBg
                 SetWinEventHook(EVENT_OBJECT_DESTROY, EVENT_OBJECT_REORDER, IntPtr.Zero, winEventProc, a.Pid, 0, 0),
                 SetWinEventHook(EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE, IntPtr.Zero, winEventProc, a.Pid, 0, 0),
                 SetWinEventHook(EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED, IntPtr.Zero, winEventProc, a.Pid, 0, 0) };
-        Log("Attached to Claude window 0x" + h.ToInt64().ToString("X"));
-        Sync(a);
-        OpenWallpaper();
-        UpdateTrayText();
+        Log("Attached to Claude window 0x" + h.ToInt64().ToString("X") + " (" + a.Popout + ")");
     }
 
     static void Detach(Attachment a)
@@ -920,27 +1158,53 @@ public static class ClaudeWEBg
             SetLayeredWindowAttributes(a.Target, 0, 255, LWA_ALPHA);
             SetWindowLong(a.Target, GWL_EXSTYLE, a.OriginalExStyle);
         }
-        StopPeeking();
-        if (attached.Count == 0) CloseWallpaper(); // it played for this window only
+        StopPeeking(a);
+        DropWallpaper(a);
+        if (soundWindow == a) soundWindow = null;
         if (!attached.Values.Any(x => x.Pid == a.Pid))
         {
             IntPtr[] hooks;
             if (pidHooks.TryGetValue(a.Pid, out hooks)) foreach (var hook in hooks) UnhookWinEvent(hook);
             pidHooks.Remove(a.Pid);
         }
+        if (quitting) return;
+        UpdateActive(); // a window past the limit may get a wallpaper now
+        MoveSound();
+        UpdateIcon();
         UpdateTrayText();
     }
+
+    // Which windows have a wallpaper: the most recently used, up to the window limit. The others are plain Claude
+    // windows, and Wallpaper Engine stops drawing for them.
+    static void UpdateActive()
+    {
+        int limit = cfg.MaxWindows <= 0 ? int.MaxValue : cfg.MaxWindows;
+        int i = 0;
+        foreach (var a in attached.Values.OrderByDescending(x => x.LastActive).ToList())
+        {
+            bool active = i++ < limit;
+            if (active == a.Active) continue; // a wallpaper that failed to open is asked again by the scan
+            a.Active = active;
+            if (!active) { StopPeeking(a); StopReading(a); DropWallpaper(a); Sync(a); }
+            else OpenWallpaper(a);
+        }
+    }
+
+    static int ShowingCount() { return attached.Values.Count(a => a.Active && Ready(a)); }
 
     static void UpdateTrayText()
     {
         if (tray == null) return;
+        var c = Current();
         string text = !enabled ? "已关闭（Ctrl+Alt+B）"
-            : attached.Count == 0 ? "等待 Claude 窗口"
-            : peeking ? "偷看中（Ctrl+Alt+K 或点一下壁纸回来）"
-            : reading ? "看清字中（Ctrl+Alt+J 回来）"
-            : string.IsNullOrEmpty(cfg.Wallpaper) ? "还没选壁纸"
-            : weOpening ? "正在打开：" + TitleOf(cfg.Wallpaper)
-            : (cfg.FollowDesktop ? "跟着桌面：" : "我选的：") + TitleOf(cfg.Wallpaper);
+            : c == null ? "等待 Claude 窗口"
+            : c.Peeking ? "偷看中（Ctrl+Alt+K 或点一下壁纸回来）"
+            : c.Reading ? "看清字中（Ctrl+Alt+J 回来）"
+            : !c.Active ? "这个窗口没垫壁纸（超过窗口数上限）"
+            : string.IsNullOrEmpty(c.Wallpaper) ? "还没选壁纸"
+            : c.WeOpening ? "正在打开：" + TitleOf(c.Wallpaper)
+            : (c.FollowDesktop ? "跟着桌面：" : "我选的：") + TitleOf(c.Wallpaper);
+        if (enabled && attached.Count > 1) text = "（" + ShowingCount() + " 个窗口有壁纸）" + text;
         text = AppName + "\n" + text;
         tray.Text = text.Length > 63 ? text.Substring(0, 62) + "…" : text; // a tray tooltip holds 63 characters
     }
@@ -954,6 +1218,7 @@ public static class ClaudeWEBg
     // background windows still stand, then the message loop ends.
     static void Quit()
     {
+        quitting = true;
         DetachAll();
         Application.Exit();
     }
@@ -970,9 +1235,10 @@ public static class ClaudeWEBg
     {
         if (ev == EVENT_SYSTEM_FOREGROUND)
         {
-            // Switching to another program ends a peek, so Claude is never left invisible behind it.
-            var p = Primary();
-            if (peeking && p != null && !Focused(p)) StopPeeking();
+            // Switching away from a window ends its peek, so Claude is never left invisible behind another one.
+            var front = FocusedWindow();
+            foreach (var p in attached.Values.ToList()) if (p.Peeking && p != front) StopPeeking(p);
+            if (front != null && front.LastActive != activeCount) { front.LastActive = ++activeCount; Activated(); }
             SyncAll();
             return;
         }
@@ -980,14 +1246,25 @@ public static class ClaudeWEBg
         Attachment a;
         if (ev == EVENT_OBJECT_SHOW && !attached.ContainsKey(hwnd))
         {
-            // A Claude window opening: attach now rather than at the next scan (one window gets the wallpaper).
-            if (attached.Count == 0 && IsClaudeMain(hwnd)) Attach(hwnd);
+            // A Claude window opening: attach now rather than at the next scan.
+            if (IsClaudeMain(hwnd)) Attach(hwnd);
             return;
         }
         if (!attached.TryGetValue(hwnd, out a)) return;
         if (ev == EVENT_SYSTEM_MOVESIZESTART) a.Moving = true;
         else if (ev == EVENT_SYSTEM_MOVESIZEEND) a.Moving = false;
         Sync(a);
+    }
+
+    // Another Claude window became the current one: it may take a wallpaper from one used longer ago (past the window
+    // limit), the sound goes with it, and the tray shows its wallpaper.
+    static void Activated()
+    {
+        UpdateActive();
+        MoveSound();
+        UpdateIcon();
+        UpdateChecks();
+        UpdateTrayText();
     }
 
     static byte ToAlpha(double opacity) { return (byte)Math.Round(Math.Max(0.3, Math.Min(1.0, opacity)) * 255); }
@@ -1077,22 +1354,29 @@ public static class ClaudeWEBg
             WriteAlpha(a, a.Alpha);
     }
 
-    static bool Focused(Attachment a)
+    static bool Focused(Attachment a) { return a != null && FocusedWindow() == a; }
+
+    // The Claude window in front: the foreground window itself, or the one it belongs to. A popup of Claude's that
+    // belongs to no window counts for the one used last: all of Claude's windows are one process, so the pid alone
+    // can't tell which.
+    static Attachment FocusedWindow()
     {
         var fg = GetForegroundWindow();
-        if (fg == IntPtr.Zero) return false;
-        var root = GetAncestor(fg, GA_ROOTOWNER);
-        if (fg == a.Target || root == a.Target) return true;
+        if (fg == IntPtr.Zero) return null;
+        Attachment a;
+        if (attached.TryGetValue(fg, out a) || attached.TryGetValue(GetAncestor(fg, GA_ROOTOWNER), out a)) return a;
         uint pid;
         GetWindowThreadProcessId(fg, out pid);
-        return pid == a.Pid && !attached.ContainsKey(root); // a Claude popup that belongs to no other window
+        a = null;
+        foreach (var x in attached.Values) if (x.Pid == pid && (a == null || x.LastActive > a.LastActive)) a = x;
+        return a;
     }
 
-    static bool WallpaperShown() { return we != IntPtr.Zero && IsWindowVisible(we); }
+    static bool WallpaperShown(Attachment a) { return a.We != IntPtr.Zero && IsWindowVisible(a.We); }
 
     static void HideBg(Attachment a)
     {
-        if (WallpaperShown()) ShowWindow(we, 0);
+        if (WallpaperShown(a)) ShowWindow(a.We, 0);
     }
 
     // Shows the wallpaper at place, just under its Claude window. Wallpaper Engine's window covers the whole
@@ -1102,8 +1386,8 @@ public static class ClaudeWEBg
     static void PlaceBg(Attachment a, Rectangle place, Rectangle canvas)
     {
         ClipWallpaper(a, place, canvas);
-        if (canvas != a.Canvas || !WallpaperShown() || GetWindow(a.Target, GW_HWNDNEXT) != we)
-            SetWindowPos(we, a.Target, canvas.X, canvas.Y, canvas.Width, canvas.Height, SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOOWNERZORDER);
+        if (canvas != a.Canvas || !WallpaperShown(a) || GetWindow(a.Target, GW_HWNDNEXT) != a.We)
+            SetWindowPos(a.We, a.Target, canvas.X, canvas.Y, canvas.Width, canvas.Height, SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOOWNERZORDER);
         a.Canvas = canvas;
         a.Placed = place;
     }
@@ -1128,7 +1412,7 @@ public static class ClaudeWEBg
                 DeleteObject(round);
             }
         }
-        if (SetWindowRgn(we, rgn, true) == 0 && rgn != IntPtr.Zero) DeleteObject(rgn);
+        if (SetWindowRgn(a.We, rgn, true) == 0 && rgn != IntPtr.Zero) DeleteObject(rgn);
         a.Region = key;
     }
 
@@ -1171,7 +1455,7 @@ public static class ClaudeWEBg
     static void Sync(Attachment a)
     {
         SyncWindow(a);
-        if (attached.ContainsKey(a.Target) && IsWindow(a.Target)) ClickThrough(a, peeking);
+        if (attached.ContainsKey(a.Target) && IsWindow(a.Target)) ClickThrough(a, a.Peeking);
     }
 
     // While Claude is invisible for a peek, clicks go through it to the wallpaper (which ends the peek)
@@ -1186,19 +1470,19 @@ public static class ClaudeWEBg
     static void SyncWindow(Attachment a)
     {
         if (!IsWindow(a.Target)) { Detach(a); return; }
-        if (we != IntPtr.Zero && !IsWindow(we))
+        if (a.We != IntPtr.Zero && !IsWindow(a.We))
         {
             // Wallpaper Engine closed its window (it quit, or reloaded): opaque until it is asked again.
-            Log("Wallpaper Engine's window went away");
-            we = IntPtr.Zero;
-            weFile = null;
+            Log("Wallpaper Engine's window went away (" + a.Popout + ")");
+            a.We = IntPtr.Zero;
+            a.WeFile = null;
             UpdateTrayText();
         }
         bool minimized = IsIconic(a.Target);
         if (!IsWindowVisible(a.Target) || minimized || CloakedBy(a.Target) != 0)
         {
             // Hidden, minimized or on another virtual desktop: opaque now, so its restore animation runs opaque too.
-            StopPeeking();
+            StopPeeking(a);
             a.Shown = false;
             a.WasMinimized = minimized;
             SetAlpha(a, 255, false);
@@ -1223,7 +1507,7 @@ public static class ClaudeWEBg
             a.HoldUntil = animates ? now + AnimationHoldMs : now;
             holding = animates;
         }
-        else if (rect.Size != a.Last.Size && !a.Moving && WallpaperShown() && Animations())
+        else if (rect.Size != a.Last.Size && !a.Moving && WallpaperShown(a) && Animations())
         {
             // Maximizing, restoring down and snapping animate a picture of the window taken before, with
             // the opacity it had then, between its old and new frame: making it opaque now would not show.
@@ -1237,8 +1521,8 @@ public static class ClaudeWEBg
         if (!holding) a.Landing = false;
         a.Last = rect;
 
-        if (!enabled || !Ready(a) || a.Moving) StopPeeking(); // nothing to look at, or a drag of an invisible window
-        if (!enabled || !Ready(a) || a.Moving || a.Landing)
+        if (!enabled || !a.Active || !Ready(a) || a.Moving) StopPeeking(a); // nothing to look at, or a drag of an invisible window
+        if (!enabled || !a.Active || !Ready(a) || a.Moving || a.Landing)
         {
             // Off (or no wallpaper yet) fades out; a drag (like Windows' own acrylic) or a landing turns opaque at once.
             SetAlpha(a, 255, !a.Moving && !a.Landing);
@@ -1254,67 +1538,80 @@ public static class ClaudeWEBg
             return; // the opacity stays as it was, so the animation lands without a flash
         }
         PlaceBg(a, rect, rect);
-        double normal = Focused(a) ? cfg.Focused : cfg.Unfocused;
-        SetAlpha(a, peeking ? PeekAlpha(cfg.Peek, normal) : reading ? ReadAlpha(cfg.Read, normal) : ToAlpha(normal), true);
+        double normal = Focused(a) ? a.Focused : a.Unfocused;
+        SetAlpha(a, a.Peeking ? PeekAlpha(a.Peek, normal) : a.Reading ? ReadAlpha(a.Read, normal) : ToAlpha(normal), true);
     }
 
     // Reading (Ctrl+Alt+J): the other way from a peek. Windows fades a window only as a whole, so the words cannot
     // turn solid alone; Claude fades up to the reading level instead, and the wallpaper dims behind it. Stays on, in
-    // Claude and out of it, until pressed again or a peek starts.
+    // Claude and out of it, until pressed again or a peek starts. Acts on the current window.
     static void Read()
     {
-        if (reading) { StopReading(); SyncAll(); return; }
-        if (!enabled)
+        var a = Current();
+        if (a != null && a.Reading) { StopReading(a); Sync(a); return; }
+        if (!enabled || a == null || !a.Active)
         {
-            tray.ShowBalloonTip(3000, AppName, "壁纸关着，Claude 本来就是不透明的。", ToolTipIcon.Info);
+            tray.ShowBalloonTip(3000, AppName, a == null ? "没找到 Claude 窗口。"
+                : "这个窗口没垫壁纸，Claude 本来就是不透明的。", ToolTipIcon.Info);
             return;
         }
-        StopPeeking();
-        reading = true;
-        readItem.Checked = true;
+        StopPeeking(a);
+        a.Reading = true;
+        UpdateChecks();
         UpdateTrayText();
-        SyncAll();
+        Sync(a);
     }
 
-    static void StopReading()
+    static void StopReading(Attachment a)
     {
-        if (!reading) return;
-        reading = false;
-        if (readItem != null) readItem.Checked = false;
+        if (!a.Reading) return;
+        a.Reading = false;
+        UpdateChecks();
         UpdateTrayText();
     }
 
     // Peek: Claude fades out completely so the whole wallpaper shows, and fades back on the next press, a
     // click on the wallpaper, or a switch to another program. Windows fades a window as a whole, so this is
-    // the only way to see the wallpaper unveiled; Claude's text goes with its background.
+    // the only way to see the wallpaper unveiled; Claude's text goes with its background. Acts on the current window.
     static void Peek()
     {
-        if (peeking) { StopPeeking(); SyncAll(); return; }
-        var a = Primary();
-        if (a == null || !enabled || !Ready(a))
+        var a = Current();
+        if (a != null && a.Peeking) { StopPeeking(a); Sync(a); return; }
+        if (a == null || !enabled || !a.Active || !Ready(a))
         {
             tray.ShowBalloonTip(3000, AppName, !enabled ? "壁纸关着，先按 Ctrl+Alt+B 打开。"
-                : a == null ? "没找到 Claude 窗口。" : "壁纸还没加载好，稍等一下。", ToolTipIcon.Info);
+                : a == null ? "没找到 Claude 窗口。" : !a.Active ? "这个窗口没垫壁纸（超过窗口数上限）。"
+                : "壁纸还没加载好，稍等一下。", ToolTipIcon.Info);
             return;
         }
         if (IsIconic(a.Target) || !IsWindowVisible(a.Target)) return;
         if (mouseHook == IntPtr.Zero) mouseHook = SetWindowsHookEx(WH_MOUSE_LL, mouseProc, GetModuleHandle(null), 0);
         if (mouseHook == IntPtr.Zero) Log("Could not watch the mouse; a click will not end the peek");
-        StopReading();
-        peeking = true;
-        peekItem.Checked = true;
+        StopReading(a);
+        a.Peeking = true;
+        UpdateChecks();
         UpdateTrayText();
-        SyncAll();
+        Sync(a);
     }
 
+    static bool AnyPeeking() { return attached.Values.Any(x => x.Peeking); }
+
     // Only the flag and the mouse hook: the caller syncs, or is inside a sync already.
-    static void StopPeeking()
+    static void StopPeeking(Attachment a)
     {
-        if (!peeking) return;
-        peeking = false;
-        if (peekItem != null) peekItem.Checked = false;
-        if (swallowUp == 0) Unhook(); // else once that button-up has gone by
+        if (!a.Peeking) return;
+        a.Peeking = false;
+        UpdateChecks();
+        if (swallowUp == 0 && !AnyPeeking()) Unhook(); // else once that button-up has gone by
         UpdateTrayText();
+    }
+
+    // The tray menu's ticks show the current window.
+    static void UpdateChecks()
+    {
+        var c = Current();
+        if (peekItem != null) peekItem.Checked = c != null && c.Peeking;
+        if (readItem != null) readItem.Checked = c != null && c.Reading;
     }
 
     static void Unhook()
@@ -1335,17 +1632,18 @@ public static class ClaudeWEBg
             if (swallowUp != 0 && m == swallowUp)
             {
                 swallowUp = 0;
-                if (!peeking) ui.Post(_ => { if (!peeking) Unhook(); }, null);
+                if (!AnyPeeking()) ui.Post(_ => { if (!AnyPeeking()) Unhook(); }, null);
                 return (IntPtr)1;
             }
-            if (peeking && (m == WM_LBUTTONDOWN || m == WM_RBUTTONDOWN || m == WM_MBUTTONDOWN))
+            if (m == WM_LBUTTONDOWN || m == WM_RBUTTONDOWN || m == WM_MBUTTONDOWN)
             {
                 var p = (MSLLHOOKSTRUCT)Marshal.PtrToStructure(data, typeof(MSLLHOOKSTRUCT));
-                var a = Primary();
-                if (a != null && a.Last.Contains(p.X, p.Y) && !OverClaude(a.Target, p.X, p.Y))
+                foreach (var a in attached.Values)
                 {
+                    if (!a.Peeking || !a.Last.Contains(p.X, p.Y) || OverClaude(a.Target, p.X, p.Y)) continue;
                     swallowUp = m + 1; // WM_xBUTTONUP
-                    ui.Post(_ => PeekClicked(), null);
+                    var clicked = a;
+                    ui.Post(_ => PeekClicked(clicked), null);
                     return (IntPtr)1;
                 }
             }
@@ -1365,13 +1663,11 @@ public static class ClaudeWEBg
         return false;
     }
 
-    static void PeekClicked()
+    static void PeekClicked(Attachment a)
     {
-        if (!peeking) return;
-        StopPeeking();
-        var a = Primary();
-        if (a == null) return;
-        SyncAll();
+        if (!a.Peeking || !attached.ContainsKey(a.Target)) return;
+        StopPeeking(a);
+        Sync(a);
         SetForegroundWindow(a.Target);
     }
 
@@ -1379,9 +1675,13 @@ public static class ClaudeWEBg
     {
         enabled = !enabled;
         enabledItem.Checked = enabled;
-        if (enabled) OpenWallpaper();
+        if (enabled)
+        {
+            foreach (var a in attached.Values) a.Active = false; // so UpdateActive opens each one's wallpaper again
+            UpdateActive();
+        }
         SyncAll();               // fades Claude back to opaque when turned off
-        if (!enabled) CloseWallpaper(); // and Wallpaper Engine stops drawing it
+        if (!enabled) foreach (var a in attached.Values.ToList()) CloseWallpaper(a); // and Wallpaper Engine stops drawing
         SyncAll();
         UpdateTrayText();
     }
@@ -1410,10 +1710,18 @@ public static class ClaudeWEBg
         catch (Exception) { return null; }
     }
 
-    // Tray icon cut from the middle of the wallpaper's preview; the program's own icon when there is none.
+    // What the current window plays (the wallpaper picked last when there is no Claude window).
+    static string CurrentWallpaper()
+    {
+        var c = Current();
+        return c != null ? c.Wallpaper : cfg.Wallpaper;
+    }
+
+    // Tray icon cut from the middle of the current window's wallpaper preview; the program's own icon when there is none.
     static void UpdateIcon()
     {
-        var w = Find(cfg.Wallpaper);
+        if (tray == null) return;
+        var w = Find(CurrentWallpaper());
         Icon icon = null;
         using (var img = w == null ? null : LoadPreview(w.Preview, 32, 32))
             if (img != null)
@@ -1493,6 +1801,7 @@ public static class ClaudeWEBg
         foreach (var item in old) DisposeItem(item);
         RescanWallpapers();
         var thumb = new Size(64, 36);
+        var playing = CurrentWallpaper();
 
         var groups = new List<KeyValuePair<string, List<Wallpaper>>>();
         foreach (var t in TypeOrder) groups.Add(new KeyValuePair<string, List<Wallpaper>>(TypeNames[t], wallpapers.Where(w => !w.Builtin && w.Type == t).ToList()));
@@ -1511,13 +1820,13 @@ public static class ClaudeWEBg
                 {
                     var file = w.File;
                     var item = new ToolStripMenuItem(w.Title, LoadPreview(w.Preview, thumb.Width, thumb.Height)) { Tag = w, ImageScaling = ToolStripItemImageScaling.None };
-                    item.Checked = string.Equals(file, cfg.Wallpaper, StringComparison.OrdinalIgnoreCase);
-                    item.Click += (s2, e2) => PickWallpaper(file);
+                    item.Checked = SameFile(file, playing);
+                    item.Click += (s2, e2) => PickWallpaper(Current(), file);
                     sub.DropDownItems.Add(item);
                 }
             };
             sub.DropDownItems.Add(new ToolStripMenuItem("…")); // a placeholder so the arrow shows; filled on opening
-            if (g.Value.Any(w => string.Equals(w.File, cfg.Wallpaper, StringComparison.OrdinalIgnoreCase))) sub.Checked = true;
+            if (g.Value.Any(w => SameFile(w.File, playing))) sub.Checked = true;
             menu.DropDownItems.Add(sub);
         }
         if (wallpapers.Count == 0) menu.DropDownItems.Add(new ToolStripMenuItem("没找到壁纸（Wallpaper Engine 装了吗？）") { Enabled = false });
@@ -1543,71 +1852,103 @@ public static class ClaudeWEBg
         enabledItem = new ToolStripMenuItem("启用") { Checked = true, ShortcutKeyDisplayString = "Ctrl+Alt+B" };
         enabledItem.Click += (s, e) => Toggle();
         menu.Items.Add(enabledItem);
+        menu.Items.Add(new ToolStripSeparator());
+
+        // From here down to the opacities, everything is the current window's own. With more than one Claude window
+        // the menu says so: the current one is the one used last (the menu itself takes the focus from it).
+        var whichItem = new ToolStripMenuItem("下面这些只改当前窗口（最后用过的那个）") { Enabled = false };
+        menu.Items.Add(whichItem);
+        menu.Opening += (s, e) => whichItem.Visible = attached.Count > 1;
         peekItem = new ToolStripMenuItem("偷看壁纸") { ShortcutKeyDisplayString = "Ctrl+Alt+K" };
         peekItem.Click += (s, e) => Peek();
         menu.Items.Add(peekItem);
         readItem = new ToolStripMenuItem("看清字") { ShortcutKeyDisplayString = "Ctrl+Alt+J" };
         readItem.Click += (s, e) => Read();
         menu.Items.Add(readItem);
+        menu.Opening += (s, e) => UpdateChecks();
         menu.Items.Add(new ToolStripSeparator());
 
         // Where the wallpaper comes from: two choices, Ctrl+Alt+W switches between them.
         followItem = new ToolStripMenuItem("跟着桌面");
-        followItem.Click += (s, e) => { if (!cfg.FollowDesktop) SwitchSource(); };
+        followItem.Click += (s, e) => { if (!Following()) SwitchSource(); };
         menu.Items.Add(followItem);
         mineItem = new ToolStripMenuItem("我选的");
-        mineItem.Click += (s, e) => { if (cfg.FollowDesktop) SwitchSource(); };
+        mineItem.Click += (s, e) => { if (Following()) SwitchSource(); };
         menu.Items.Add(mineItem);
         menu.Opening += (s, e) =>
         {
-            var desktop = CurrentDesktopWallpaper();
+            var c = Current();
+            var desktop = DesktopWallpaperOf(c);
+            bool follow = Following();
+            var custom = c != null ? c.Custom : cfg.Custom;
+            bool hasCustom = !string.IsNullOrEmpty(custom) && File.Exists(custom);
             followItem.Text = "跟着桌面：" + (desktop == null ? "读不到" : TitleOf(desktop));
-            followItem.Enabled = desktop != null;
-            followItem.Checked = cfg.FollowDesktop;
-            mineItem.Text = "我选的：" + (HasCustom() ? TitleOf(cfg.Custom) : "还没选（在「选壁纸」里挑一张）");
-            mineItem.Enabled = HasCustom();
-            mineItem.Checked = !cfg.FollowDesktop;
+            followItem.Enabled = desktop != null && c != null;
+            followItem.Checked = follow;
+            mineItem.Text = "我选的：" + (hasCustom ? TitleOf(custom) : "还没选（在「选壁纸」里挑一张）");
+            mineItem.Enabled = hasCustom && c != null;
+            mineItem.Checked = !follow;
             // The key goes to the other one: that is where it switches to.
-            followItem.ShortcutKeyDisplayString = switchKey && !cfg.FollowDesktop ? "Ctrl+Alt+W" : null;
-            mineItem.ShortcutKeyDisplayString = switchKey && cfg.FollowDesktop ? "Ctrl+Alt+W" : null;
+            followItem.ShortcutKeyDisplayString = switchKey && !follow ? "Ctrl+Alt+W" : null;
+            mineItem.ShortcutKeyDisplayString = switchKey && follow ? "Ctrl+Alt+W" : null;
         };
 
         var wallMenu = new ToolStripMenuItem("选壁纸");
         wallMenu.DropDownItems.Add(new ToolStripMenuItem("…"));
         wallMenu.DropDownOpening += (s, e) => FillWallpaperMenu(wallMenu);
         menu.Items.Add(wallMenu);
-        menu.Items.Add("随机换一张", null, (s, e) => { RescanWallpapers(); NextWallpaper(); });
+        menu.Items.Add("随机换一张", null, (s, e) => { RescanWallpapers(); NextWallpaper(Current()); });
         var rotateLabels = new[] { "关", "每 15 分钟", "每 30 分钟", "每小时" };
         var rotateMinutes = new[] { 0, 15, 30, 60 };
-        menu.Items.Add(ChoiceMenu("自动轮换", rotateLabels, i => cfg.RotateMinutes == rotateMinutes[i],
-            i =>
-            {
-                if (rotateMinutes[i] > 0 && cfg.FollowDesktop) SetFollowDesktop(false);
-                cfg.RotateMinutes = rotateMinutes[i]; cfg.Save(); ConfigureRotation();
-            }));
-        menu.Items.Add("重新加载壁纸", null, (s, e) => { CloseWallpaper(); SyncAll(); OpenWallpaper(); });
+        menu.Items.Add(ChoiceMenu("自动轮换", rotateLabels,
+            i => { var c = Current(); return (c != null ? c.RotateMinutes : cfg.RotateMinutes) == rotateMinutes[i]; },
+            i => SetRotation(Current(), rotateMinutes[i])));
+        menu.Items.Add("重新加载壁纸", null, (s, e) =>
+        {
+            var c = Current();
+            if (c == null) return;
+            CloseWallpaper(c);
+            Sync(c);
+            OpenWallpaper(c);
+        });
         menu.Items.Add(new ToolStripSeparator());
 
+        // Each opacity is set on the current window and kept as the one new windows start with.
         var opacities = new[] { 0.4, 0.5, 0.55, 0.6, 0.7, 0.75, 0.8, 0.85, 0.88, 0.9, 0.95, 1.0 };
-        menu.Items.Add(LevelMenu("用 Claude 时的不透明度", opacities, () => cfg.Focused,
-            v => { cfg.Focused = v; cfg.Save(); SyncAll(); }));
-        menu.Items.Add(LevelMenu("切到别的程序时的不透明度", opacities, () => cfg.Unfocused,
-            v => { cfg.Unfocused = v; cfg.Save(); SyncAll(); }));
+        menu.Items.Add(LevelMenu("用 Claude 时的不透明度", opacities,
+            () => { var c = Current(); return c != null ? c.Focused : cfg.Focused; },
+            v => { var c = Current(); cfg.Focused = v; if (c != null) c.Focused = v; Saved(c); }));
+        menu.Items.Add(LevelMenu("切到别的程序时的不透明度", opacities,
+            () => { var c = Current(); return c != null ? c.Unfocused : cfg.Unfocused; },
+            v => { var c = Current(); cfg.Unfocused = v; if (c != null) c.Unfocused = v; Saved(c); }));
         var peekLevels = new[] { 0.2, 0.3, 0.4, 0.0 };
         menu.Items.Add(ChoiceMenu("偷看时的不透明度", new[] { "20%", "30%（字还看得清）", "40%", "0%（全透明，字也看不见）" },
-            i => Math.Abs(cfg.Peek - peekLevels[i]) < 0.001,
-            i => { cfg.Peek = peekLevels[i]; cfg.Save(); SyncAll(); }));
+            i => { var c = Current(); return Math.Abs((c != null ? c.Peek : cfg.Peek) - peekLevels[i]) < 0.001; },
+            i => { var c = Current(); cfg.Peek = peekLevels[i]; if (c != null) c.Peek = peekLevels[i]; Saved(c); }));
         var readLevels = new[] { 0.7, 0.85, 1.0 };
         menu.Items.Add(ChoiceMenu("看清字时的不透明度", new[] { "70%", "85%", "100%（完全不透明）" },
-            i => Math.Abs(cfg.Read - readLevels[i]) < 0.001,
-            i => { cfg.Read = readLevels[i]; cfg.Save(); SyncAll(); }));
+            i => { var c = Current(); return Math.Abs((c != null ? c.Read : cfg.Read) - readLevels[i]) < 0.001; },
+            i => { var c = Current(); cfg.Read = readLevels[i]; if (c != null) c.Read = readLevels[i]; Saved(c); }));
         menu.Items.Add(new ToolStripSeparator());
 
-        // Off by default: with the desktop playing the same wallpaper, its sound would come twice.
-        var soundItem = new ToolStripMenuItem("壁纸声音（Claude 后面这张）");
+        // Off by default: with the desktop playing the same wallpaper, its sound would come twice. With several
+        // windows, only the current one's sounds.
+        var soundItem = new ToolStripMenuItem("壁纸声音（当前窗口后面这张）");
         soundItem.Click += (s, e) => SetSound(!cfg.Sound);
         menu.Items.Add(soundItem);
         menu.Opening += (s, e) => soundItem.Checked = cfg.Sound;
+        var limits = new[] { 1, 2, 3, 0 };
+        menu.Items.Add(ChoiceMenu("最多垫几个窗口", new[] { "1 个（最后用过的那个）", "2 个", "3 个", "全部" },
+            i => cfg.MaxWindows == limits[i],
+            i =>
+            {
+                cfg.MaxWindows = limits[i];
+                cfg.Save();
+                Log("Window limit: " + (limits[i] == 0 ? "all" : limits[i].ToString()));
+                UpdateActive();
+                SyncAll();
+                UpdateTrayText();
+            }));
         menu.Items.Add(new ToolStripSeparator());
 
         var startupItem = new ToolStripMenuItem("开机自启");
@@ -1703,8 +2044,8 @@ public static class ClaudeWEBg
         tray = new NotifyIcon { Text = AppName, Visible = true };
         tray.ContextMenuStrip = BuildMenu();
         tray.DoubleClick += (s, e) => Toggle();
-        rotateTimer = new Timer();
-        rotateTimer.Tick += (s, e) => { if (Primary() != null && enabled) { RescanWallpapers(); NextWallpaper(); } };
+        rotateTimer = new Timer { Interval = 30000 }; // each window keeps its own rotation; this checks which are due
+        rotateTimer.Tick += (s, e) => RotateTick();
         fadeTimer = new Timer { Interval = 15 };
         fadeTimer.Tick += (s, e) => FadeStep();
         holdTimer = new Timer { Interval = 50 };
@@ -1720,27 +2061,18 @@ public static class ClaudeWEBg
         volumeTimer.Tick += (s, e) => VolumeTick();
 
         RescanWallpapers();
-        // Following the desktop: start with what it shows now, rather than open the last one and switch a moment later.
-        if (cfg.FollowDesktop)
-        {
-            var now = CurrentDesktopWallpaper();
-            if (now != null && Find(now) != null && File.Exists(now) && !string.Equals(now, cfg.Wallpaper, StringComparison.OrdinalIgnoreCase))
-            {
-                cfg.Wallpaper = now;
-                cfg.Save();
-            }
-        }
-        // First run: start with what Wallpaper Engine already shows on the main screen.
+        // First run: start with what Wallpaper Engine already shows on the main screen. (A window that follows the
+        // desktop starts with what its own screen shows: see Add.)
         if (string.IsNullOrEmpty(cfg.Wallpaper) || !File.Exists(cfg.Wallpaper))
         {
-            var desktop = CurrentDesktopWallpaper();
+            var desktop = DesktopFor(ReadWeConfig(), null);
             cfg.Wallpaper = desktop != null && File.Exists(desktop) ? desktop : wallpapers.Select(w => w.File).FirstOrDefault() ?? "";
             if (firstRun && desktop != null) cfg.FollowDesktop = true;
             cfg.Save();
         }
         UpdateIcon();
-        ConfigureRotation();
         UpdateTrayText();
+        rotateTimer.Start();
 
         bool hotkey = RegisterHotKey(host.Handle, HotkeyToggle, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, (uint)Keys.B);
         bool peekKey = RegisterHotKey(host.Handle, HotkeyPeek, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, (uint)Keys.K);
@@ -1764,39 +2096,43 @@ public static class ClaudeWEBg
         globalHooks.Add(SetWinEventHook(EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND, IntPtr.Zero, winEventProc, 0, 0, WINEVENT_SKIPOWNPROCESS));
         globalHooks.Add(SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW, IntPtr.Zero, winEventProc, 0, 0, WINEVENT_SKIPOWNPROCESS));
 
-        // Every 2 seconds, and once right away: attach a Claude window that opened, check the attached one
+        // Every 2 seconds, and once right away: attach Claude windows that opened, check the attached ones
         // for anything an event missed, and ask Wallpaper Engine again for a wallpaper whose window went away.
         Action scan = () =>
         {
-            if (attached.Count == 0)
-                foreach (var h in FindClaudeWindows()) { Attach(h); break; }
+            // Bottom first, so the window on top counts as the one used last.
+            var found = FindClaudeWindows().Where(h => !attached.ContainsKey(h)).Reverse().ToList();
+            foreach (var h in found) Add(h);
+            if (found.Count > 0) Activated();
             foreach (var a in attached.Values.ToList())
             {
                 if (IsWindow(a.Target) && enabled) Verify(a);
                 Sync(a);
             }
-            var p = Primary();
-            if (p != null && enabled && !weOpening && !Ready(p) && unchecked(Environment.TickCount - weAskedAt) > ReopenAfterMs)
-                OpenWallpaper();
-            // Claude went to another virtual desktop and the wallpaper's window, which is not ours to move,
-            // stayed behind: Wallpaper Engine opens a new one on the desktop in view.
-            else if (p != null && enabled && Ready(p) && WallpaperShown() && CloakedBy(p.Target) == 0
-                && (CloakedBy(we) & DWM_CLOAKED_SHELL) != 0)
+            foreach (var a in attached.Values.ToList())
             {
-                Log("Claude is on another virtual desktop than the wallpaper: reopening it there");
-                var file = weFile;
-                CloseWallpaper();
-                SyncAll();
-                if (file != null) OpenWallpaper();
+                if (!enabled || !a.Active || !IsWindow(a.Target)) continue;
+                if (!a.WeOpening && !Ready(a) && unchecked(Environment.TickCount - a.WeAskedAt) > ReopenAfterMs)
+                    OpenWallpaper(a);
+                // The Claude window went to another virtual desktop and its wallpaper's window, which is not ours
+                // to move, stayed behind: Wallpaper Engine opens a new one on the desktop in view.
+                else if (Ready(a) && WallpaperShown(a) && CloakedBy(a.Target) == 0 && (CloakedBy(a.We) & DWM_CLOAKED_SHELL) != 0)
+                {
+                    Log("Claude window 0x" + a.Target.ToInt64().ToString("X") + " is on another virtual desktop than its wallpaper: reopening it there");
+                    CloseWallpaper(a);
+                    Sync(a);
+                    OpenWallpaper(a);
+                }
             }
             if (claudePids.Count > 64) claudePids.Clear(); // forget pids of processes long gone
         };
         var timer = new Timer { Interval = 2000 };
-        timer.Tick += (s, e) => { scan(); FollowDesktop(false); };
+        timer.Tick += (s, e) => { scan(); FollowDesktop(); };
 
         // Restore the Claude window on every way out the process can still see.
         Application.ApplicationExit += (s, e) =>
         {
+            quitting = true;
             DetachAll();
             Unhook();
             timer.Stop();
@@ -1810,6 +2146,8 @@ public static class ClaudeWEBg
         AppDomain.CurrentDomain.ProcessExit += (s, e) => RestoreTargets();
         SystemEvents.SessionEnding += (s, e) => { RestoreTargets(); ui.Post(_ => Quit(), null); };
 
+        // Wallpaper windows of ours left from before (this program was killed): closed, never taken in.
+        foreach (var left in FindPopouts(null)) { leftovers.Add(left); PostMessage(left, WM_CLOSE, IntPtr.Zero, IntPtr.Zero); }
         scan();
         timer.Start();
         Application.Run();
